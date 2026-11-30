@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `frame, dx, dy`; `align_rot()` returns `frame, angle`. Frame numbers are 0-based,
     stacks are frame-first `(frames, rows, cols)`, and an empty input returns an empty
     table with the same columns.
+  - `align_trans()` and `align_rot()` compare same-shaped reference and target images;
+    `align_movie()` handles a cropped reference by taking its top-left corner as
+    `ref_origin=(x, y)`.
+  - Method names are `'ncc'` / `'fft'` for translation and `'rotate'` / `'polar'` for
+    rotation.
   - `im_to_polar()` returns the polar image as a NumPy array.
   - The public functions validate their inputs once and delegate to private, array-based
     implementations that return the frozen `Translation` / `Rotation` records.

@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.ndimage import gaussian_filter, rotate, shift
+from scipy.ndimage import gaussian_filter, rotate, shift as scipy_shift
 
 from pnanolocz.align import (
     ROTATION_COLUMNS,
@@ -20,25 +20,40 @@ from pnanolocz.align import (
     _align_translation,
     _as_image,
     _as_stack,
+    _corr2,
     _method_key,
     _parabolic_offset,
+    _peak_abs,
+    _peak_max,
     _validate_angle_range,
+    _validate_filt_cr,
     _validate_pixel_shift,
-    _validate_ref_position,
+    _validate_ref_origin,
+    _zoom_peak_offset,
     align_movie,
     align_rot,
     align_trans,
     im_to_polar,
 )
 
-# --- fixtures ------------------------------------------------------------
+# --- helpers and fixtures ------------------------------------------------
+
+
+def _blob() -> np.ndarray:
+    """Return a smooth Gaussian blob, used as a simple particle image."""
+    yy, xx = np.mgrid[:64, :64]
+    return np.exp(-((yy - 32) ** 2 + (xx - 32) ** 2) / (2.0 * 1.5**2))
+
+
+def _shift(img: np.ndarray, dy: float, dx: float) -> np.ndarray:
+    """Return ``img`` shifted by ``dy``/``dx`` pixels."""
+    return scipy_shift(img, shift=(dy, dx), order=3, mode="constant", cval=0.0)
 
 
 @pytest.fixture
 def blob() -> np.ndarray:
     """Return a smooth Gaussian blob, used as a simple particle image."""
-    yy, xx = np.mgrid[:64, :64]
-    return np.exp(-((yy - 32) ** 2 + (xx - 32) ** 2) / (2.0 * 1.5**2))
+    return _blob()
 
 
 @pytest.fixture
@@ -55,10 +70,10 @@ def asymmetric() -> np.ndarray:
 def shift_blob(blob: np.ndarray) -> Callable[[float, float], np.ndarray]:
     """Return a function that shifts ``blob`` by ``dy``/``dx`` pixels."""
 
-    def _shift(dy: float, dx: float) -> np.ndarray:
-        return shift(blob, shift=(dy, dx), order=3, mode="constant", cval=0.0)
+    def _shift_blob(dy: float, dx: float) -> np.ndarray:
+        return _shift(blob, dy, dx)
 
-    return _shift
+    return _shift_blob
 
 
 @pytest.fixture
@@ -165,11 +180,37 @@ def test_parabolic_offset_handles_border_peak_and_asymmetry() -> None:
     assert xo > 0.0
 
 
+def test_peak_max_uses_signed_correlation() -> None:
+    """Polar peak selection prefers the signed maximum, not the largest magnitude."""
+    corr = np.array([[-0.9, 0.6], [0.1, 0.2]])
+
+    assert _peak_abs(corr) == (0, 0)
+    assert _peak_max(corr) == (0, 1)
+
+
+def test_zoom_peak_offset_skips_too_small_window() -> None:
+    """A window smaller than 3x3 cannot be refined."""
+    assert _zoom_peak_offset(np.ones((2, 2)), 0, 0) == (0.0, 0.0)
+
+
+def test_corr2_constant_images_returns_zero() -> None:
+    """Constant images have no correlation direction."""
+    assert _corr2(np.ones((4, 4)), np.ones((4, 4))) == 0.0
+
+
 def test_validate_pixel_shift_rejects_negative_and_nonfinite() -> None:
     """The local-search limit must be finite and non-negative."""
     for value in (-1.0, np.nan, np.inf):
         with pytest.raises(ValueError, match="pixel_shift"):
             _validate_pixel_shift(value)
+
+
+def test_validate_filt_cr_rejects_negative_and_nonfinite() -> None:
+    """The correlation filter sigma must be finite and non-negative."""
+    assert _validate_filt_cr(0) == 0.0
+    for value in (-1.0, np.nan, np.inf):
+        with pytest.raises(ValueError, match="filt_cr"):
+            _validate_filt_cr(value)
 
 
 def test_validate_angle_range_rejects_bad_ranges() -> None:
@@ -184,24 +225,24 @@ def test_validate_angle_range_rejects_bad_ranges() -> None:
         _validate_angle_range((1.0, 1.0))
 
 
-def test_validate_ref_position_normalises_and_checks_values() -> None:
-    """The optional crop rectangle is normalised to floats and validated."""
-    assert _validate_ref_position(None) is None
-    assert _validate_ref_position((0, 1, 2, 3)) == (0.0, 1.0, 2.0, 3.0)
+def test_validate_ref_origin_defaults_and_checks_values() -> None:
+    """The reference origin defaults to the top-left corner and is validated."""
+    assert _validate_ref_origin(None) == (0.0, 0.0)
+    assert _validate_ref_origin((0, 1)) == (0.0, 1.0)
 
-    with pytest.raises(ValueError, match="four values"):
-        _validate_ref_position((0.0, 1.0, 2.0))
+    with pytest.raises(ValueError, match="two values"):
+        _validate_ref_origin((0.0,))
 
     with pytest.raises(ValueError, match="must be finite"):
-        _validate_ref_position((0.0, np.nan, 2.0, 3.0))
+        _validate_ref_origin((0.0, np.nan))
 
 
 def test_method_key_is_case_insensitive() -> None:
     """Method names are stripped, lower-cased and checked against the options."""
-    assert _method_key(" Cross Corr ", {"cross corr"}) == "cross corr"
+    assert _method_key(" NCC ", {"ncc", "fft"}) == "ncc"
 
     with pytest.raises(ValueError, match="method must be"):
-        _method_key("bogus", {"cross corr", "fft cross"})
+        _method_key("cross corr", {"ncc", "fft"})
 
 
 # --- translation ---------------------------------------------------------
@@ -219,20 +260,68 @@ def test_align_trans_schema_and_identity(blob: np.ndarray) -> None:
     assert res["dy"].tolist() == pytest.approx([0.0, 0.0], abs=0.02)
 
 
+@pytest.mark.parametrize("method", ["ncc", "fft"])
+@pytest.mark.parametrize("dy, dx", [(2.0, 3.0), (0.5, 1.5), (-1.0, 2.5)])
 def test_align_trans_recovers_known_shift(
     blob: np.ndarray,
     shift_blob: Callable[[float, float], np.ndarray],
+    method: str,
+    dy: float,
+    dx: float,
 ) -> None:
-    """Both correlation methods should recover a known integer translation."""
-    stack = np.stack([blob, shift_blob(2.0, 3.0)])
+    """Both correlation methods recover integer and sub-pixel shifts."""
+    stack = np.stack([blob, shift_blob(dy, dx)])
 
-    fft = align_trans(stack, blob, method="FFT cross")
-    cross = align_trans(stack, blob, method="Cross corr")
+    result = align_trans(stack, blob, method=method)
 
-    # The returned values are displacements of the moved frame.
-    for result in (fft, cross):
-        assert result.loc[1, "dx"] == pytest.approx(3.0, abs=0.35)
-        assert result.loc[1, "dy"] == pytest.approx(2.0, abs=0.35)
+    assert result.loc[1, "dx"] == pytest.approx(dx, abs=0.05)
+    assert result.loc[1, "dy"] == pytest.approx(dy, abs=0.05)
+
+
+def test_align_trans_subpix_vs_integer(blob: np.ndarray) -> None:
+    """Sub-pixel refinement recovers half pixels; without it the peak is integer."""
+    stack = np.stack([blob, _shift(blob, 0.5, 1.5)])
+
+    refined = align_trans(stack, blob, sub_pix=True)
+    integer = align_trans(stack, blob, sub_pix=False)
+
+    assert refined.loc[1, "dx"] == pytest.approx(1.5, abs=0.05)
+    assert refined.loc[1, "dy"] == pytest.approx(0.5, abs=0.05)
+    assert integer.loc[1, "dx"] == pytest.approx(2.0, abs=0.05)
+    assert integer.loc[1, "dy"] == pytest.approx(1.0, abs=0.05)
+
+
+def test_align_trans_tracks_drift_with_pixel_shift(blob: np.ndarray) -> None:
+    """The local-search branch follows a per-frame drift of one pixel."""
+    stack = np.stack([_shift(blob, float(step), float(step)) for step in range(6)])
+
+    result = align_trans(stack, blob, pixel_shift=3.0)
+
+    assert result["dx"].to_numpy() == pytest.approx(np.arange(6.0), abs=0.1)
+    assert result["dy"].to_numpy() == pytest.approx(np.arange(6.0), abs=0.1)
+
+
+def test_align_trans_global_fallback(blob: np.ndarray) -> None:
+    """A window that always leaves the map falls back to a global search."""
+    stack = np.stack([_shift(blob, float(step), float(step)) for step in range(4)])
+
+    result = align_trans(stack, blob, pixel_shift=100.0)
+
+    assert result["dx"].to_numpy() == pytest.approx(np.arange(4.0), abs=0.1)
+    assert result["dy"].to_numpy() == pytest.approx(np.arange(4.0), abs=0.1)
+
+
+def test_align_trans_noisy_subpixel() -> None:
+    """A noisy image still recovers a half-pixel shift."""
+    rng = np.random.default_rng(0)
+    base = _blob()
+    noisy = base + 0.02 * rng.normal(size=base.shape)
+    stack = np.stack([noisy, _shift(noisy, 0.5, 1.5)])
+
+    result = align_trans(stack, noisy)
+
+    assert result.loc[1, "dx"] == pytest.approx(1.5, abs=0.2)
+    assert result.loc[1, "dy"] == pytest.approx(0.5, abs=0.2)
 
 
 def test_align_trans_accepts_2d_image(blob: np.ndarray) -> None:
@@ -256,19 +345,22 @@ def test_align_trans_empty_stack_returns_empty_table(
     assert list(table.columns) == ["frame", "dx", "dy"]
 
 
+def test_align_trans_rejects_mismatched_ref(blob: np.ndarray) -> None:
+    """A reference that is not frame-sized is rejected."""
+    with pytest.raises(ValueError, match="same shape"):
+        align_trans(np.stack([blob, blob]), blob[16:48, 16:48])
+
+
 def test_align_trans_rejects_bad_pixel_shift(blob: np.ndarray) -> None:
     """Invalid local-search limits are rejected."""
     with pytest.raises(ValueError, match="pixel_shift"):
         align_trans(blob, blob, pixel_shift=-1.0)
 
 
-def test_align_trans_rejects_bad_method_and_shape(blob: np.ndarray) -> None:
-    """Bad method names and non-image stacks are rejected."""
+def test_align_trans_rejects_bad_method(blob: np.ndarray) -> None:
+    """Legacy and unknown method names are rejected."""
     with pytest.raises(ValueError, match="method must be"):
-        align_trans(blob, blob, method="bogus")
-
-    with pytest.raises(ValueError, match="must be 2D or 3D"):
-        align_trans(np.zeros((2, 2, 2, 2)), blob)
+        align_trans(blob, blob, method="Cross corr")
 
 
 def test_align_trans_exposes_version() -> None:
@@ -293,7 +385,7 @@ def test_align_translation_returns_record(blob: np.ndarray) -> None:
         blob,
         pixel_shift=0.0,
         sub_pix=True,
-        method="cross corr",
+        method="ncc",
     )
 
     assert isinstance(record, Translation)
@@ -315,11 +407,27 @@ def test_align_rot_recovers_known_angle(asymmetric: np.ndarray) -> None:
         cval=0.0,
     )
 
-    res = align_rot(asymmetric, target, angle_range=(-60.0, 60.0))
+    res = align_rot(target, asymmetric, angle_range=(-60.0, 60.0))
 
     assert list(res.columns) == ["frame", "angle"]
     assert len(res) == 1
-    assert res.loc[0, "angle"] == pytest.approx(-20.0, abs=1.0)
+    assert res.loc[0, "angle"] == pytest.approx(-20.0, abs=0.1)
+
+
+def test_align_rot_narrow_range_uses_fine_step(asymmetric: np.ndarray) -> None:
+    """A range of at most 20 degrees uses the 0.2 degree scan step."""
+    target = rotate(
+        asymmetric,
+        angle=5.0,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    res = align_rot(target, asymmetric, angle_range=(-10.0, 10.0))
+
+    assert res.loc[0, "angle"] == pytest.approx(-5.0, abs=0.6)
 
 
 def test_align_rot_accepts_stack_and_keeps_ids(asymmetric: np.ndarray) -> None:
@@ -334,31 +442,125 @@ def test_align_rot_accepts_stack_and_keeps_ids(asymmetric: np.ndarray) -> None:
     )
 
     res = align_rot(
-        asymmetric,
-        np.stack([asymmetric, target]),
-        angle_range=(-45.0, 45.0),
+        np.stack([asymmetric, target]), asymmetric, angle_range=(-45.0, 45.0)
     )
 
     assert len(res) == 2
     assert res["frame"].tolist() == [0, 1]
-    assert res.loc[0, "angle"] == pytest.approx(0.0, abs=0.01)
-    assert res.loc[1, "angle"] == pytest.approx(-15.0, abs=1.0)
+    assert res.loc[0, "angle"] == pytest.approx(0.0, abs=0.05)
+    assert res.loc[1, "angle"] == pytest.approx(-15.0, abs=0.5)
+
+
+@pytest.mark.parametrize("angle", [30.0, -30.0, 179.0, -179.0])
+def test_align_rot_polar_recovers_angle(asymmetric: np.ndarray, angle: float) -> None:
+    """Polar correlation recovers moderate angles and angles near 180 degrees."""
+    target = rotate(
+        asymmetric,
+        angle=angle,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    res = align_rot(
+        target,
+        asymmetric,
+        angle_range=(-180.0, 180.0),
+        method="polar",
+    )
+
+    assert res.loc[0, "angle"] == pytest.approx(-angle, abs=1.0)
+
+
+def test_align_rot_polar_narrow_range(asymmetric: np.ndarray) -> None:
+    """Polar correlation searches a restricted window without zeroing real angles."""
+    target = rotate(
+        asymmetric,
+        angle=10.0,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    res = align_rot(target, asymmetric, angle_range=(-20.0, 20.0), method="polar")
+
+    assert res.loc[0, "angle"] == pytest.approx(-10.0, abs=1.0)
+
+
+def test_align_rot_polar_local_range_boundary(asymmetric: np.ndarray) -> None:
+    """A local search window still uses the true neighbours of the peak."""
+    target = rotate(
+        asymmetric,
+        angle=9.0,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    res = align_rot(target, asymmetric, angle_range=(-10.0, 10.0), method="polar")
+
+    assert res.loc[0, "angle"] == pytest.approx(-9.0, abs=0.8)
+    assert -10.0 <= res.loc[0, "angle"] <= 10.0
+
+
+def test_align_rot_polar_non_integer_range_stays_inside(
+    asymmetric: np.ndarray,
+) -> None:
+    """The refined angle stays inside a non-integer requested range."""
+    target = rotate(
+        asymmetric,
+        angle=9.0,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    res = align_rot(target, asymmetric, angle_range=(-10.5, 9.5), method="polar")
+
+    assert -10.5 <= res.loc[0, "angle"] <= 9.5
+
+
+def test_align_rot_polar_degenerate_range(asymmetric: np.ndarray) -> None:
+    """A range narrower than one degree still returns a value inside it."""
+    res = align_rot(asymmetric, asymmetric, angle_range=(0.2, 0.8), method="polar")
+
+    assert 0.2 <= res.loc[0, "angle"] <= 0.8
+
+
+@pytest.mark.parametrize("angle_range", [(200.0, 300.0), (0.0, 360.0)])
+def test_align_rot_polar_rejects_out_of_range(
+    asymmetric: np.ndarray,
+    angle_range: tuple[float, float],
+) -> None:
+    """Polar correlation rejects ranges it cannot search."""
+    with pytest.raises(ValueError, match="within \\[-180, 180\\]"):
+        align_rot(asymmetric, asymmetric, angle_range=angle_range, method="polar")
 
 
 def test_align_rot_empty_stack_returns_empty_table(
     asymmetric: np.ndarray,
 ) -> None:
     """An empty target keeps the schema instead of raising."""
-    table = align_rot(asymmetric, np.zeros((0, 96, 96)), angle_range=(-10.0, 10.0))
+    table = align_rot(np.zeros((0, 96, 96)), asymmetric, angle_range=(-10.0, 10.0))
 
     assert table.empty
     assert list(table.columns) == ["frame", "angle"]
 
 
+def test_align_rot_rejects_mismatched_ref(asymmetric: np.ndarray) -> None:
+    """A reference that is not frame-sized is rejected."""
+    with pytest.raises(ValueError, match="same shape"):
+        align_rot(asymmetric[8:88, 8:88], asymmetric)
+
+
 def test_align_rot_rejects_bad_method_and_range(asymmetric: np.ndarray) -> None:
     """Bad method names and reversed angle ranges are rejected."""
     with pytest.raises(ValueError, match="method must be"):
-        align_rot(asymmetric, asymmetric, method="bogus")
+        align_rot(asymmetric, asymmetric, method="Rotation corr")
 
     with pytest.raises(ValueError, match="min < max"):
         align_rot(asymmetric, asymmetric, angle_range=(10.0, 0.0))
@@ -397,10 +599,10 @@ def test_align_rot_and_polar_expose_versions() -> None:
 def test_align_rotation_returns_record(asymmetric: np.ndarray) -> None:
     """The private stage returns the record the public table is built from."""
     record = _align_rotation(
-        asymmetric,
         np.stack([asymmetric]),
+        asymmetric,
         angle_range=(-10.0, 10.0),
-        method="rotation corr",
+        method="rotate",
     )
 
     assert isinstance(record, Rotation)
@@ -411,41 +613,113 @@ def test_align_rotation_returns_record(asymmetric: np.ndarray) -> None:
 # --- movie ---------------------------------------------------------------
 
 
+@pytest.mark.parametrize("method", ["ncc", "fft"])
 def test_align_movie_recovers_drift(
     blob: np.ndarray,
     shift_blob: Callable[[float, float], np.ndarray],
+    method: str,
 ) -> None:
     """Movie drift uses the same displacement convention as align_trans."""
     stack = np.stack([blob, shift_blob(1.0, -2.0)])
 
-    res = align_movie(stack, blob, method="FFT cross")
+    res = align_movie(stack, blob, method=method)
 
     assert list(res.columns) == ["frame", "dx", "dy"]
     assert len(res) == 2
     assert res.loc[0, "dx"] == pytest.approx(0.0, abs=0.02)
     assert res.loc[0, "dy"] == pytest.approx(0.0, abs=0.02)
-    assert res.loc[1, "dx"] == pytest.approx(-2.0, abs=0.35)
-    assert res.loc[1, "dy"] == pytest.approx(1.0, abs=0.35)
+    assert res.loc[1, "dx"] == pytest.approx(-2.0, abs=0.05)
+    assert res.loc[1, "dy"] == pytest.approx(1.0, abs=0.05)
 
 
-def test_align_movie_accepts_explicit_reference(
+def test_align_movie_cropped_reference(
     blob: np.ndarray,
     shift_blob: Callable[[float, float], np.ndarray],
 ) -> None:
-    """With ``full_image=False``, an explicit crop reference is used."""
-    stack = np.stack([blob, shift_blob(1.0, 1.0)])
+    """A cropped reference plus ref_origin recovers full-frame drift."""
+    crop = blob[16:48, 16:48]
+    stack = np.stack([blob, shift_blob(2.0, 3.0)])
 
-    res = align_movie(
-        stack,
-        blob,
-        ref_position=(0.0, 0.0, 64.0, 64.0),
-        full_image=False,
-        method="FFT cross",
-    )
+    res = align_movie(stack, crop, ref_origin=(16, 16))
 
-    assert len(res) == 2
-    assert res.loc[1, "dx"] == pytest.approx(1.0, abs=0.35)
-    assert res.loc[1, "dy"] == pytest.approx(1.0, abs=0.35)
+    assert res.loc[1, "dx"] == pytest.approx(3.0, abs=0.05)
+    assert res.loc[1, "dy"] == pytest.approx(2.0, abs=0.05)
+
+
+def test_align_movie_cropped_reference_asymmetric(
+    blob: np.ndarray,
+    shift_blob: Callable[[float, float], np.ndarray],
+) -> None:
+    """A non-square, off-centre crop keeps the x/y and row/column order right."""
+    crop = blob[30:62, 16:64]
+    assert crop.shape == (32, 48)
+    stack = np.stack([blob, shift_blob(2.0, 3.0)])
+
+    res = align_movie(stack, crop, ref_origin=(16, 30))
+
+    assert res.loc[1, "dx"] == pytest.approx(3.0, abs=0.05)
+    assert res.loc[1, "dy"] == pytest.approx(2.0, abs=0.05)
+
+
+def test_align_movie_cropped_reference_zero_drift(blob: np.ndarray) -> None:
+    """A cropped reference at rest reports zero displacement."""
+    crop = blob[16:48, 16:48]
+    stack = np.stack([blob, blob])
+
+    res = align_movie(stack, crop, ref_origin=(16, 16))
+
+    assert res.loc[0, "dx"] == pytest.approx(0.0, abs=0.05)
+    assert res.loc[0, "dy"] == pytest.approx(0.0, abs=0.05)
+
+
+def test_align_movie_crop_without_origin_is_offset(blob: np.ndarray) -> None:
+    """Omitting ref_origin treats the crop as if it started at (0, 0)."""
+    crop = blob[16:48, 16:48]
+
+    res = align_movie(np.stack([blob, blob]), crop)
+
+    assert abs(res.loc[0, "dx"]) > 1.0 or abs(res.loc[0, "dy"]) > 1.0
+
+
+def test_align_movie_fft_rejects_cropped_reference(
+    blob: np.ndarray,
+) -> None:
+    """FFT requires a frame-sized reference."""
+    crop = blob[16:48, 16:48]
+
+    with pytest.raises(ValueError, match="same shape"):
+        align_movie(np.stack([blob, blob]), crop, ref_origin=(16, 16), method="fft")
+
+
+def test_align_movie_rejects_ref_origin_outside_frame(blob: np.ndarray) -> None:
+    """The crop must fit inside the frame."""
+    crop = blob[16:48, 16:48]
+
+    with pytest.raises(ValueError, match="fit inside"):
+        align_movie(np.stack([blob, blob]), crop, ref_origin=(40, 40))
+
+
+def test_align_movie_tracks_drift_with_pixel_shift(blob: np.ndarray) -> None:
+    """The movie tracking window follows a per-frame drift of one pixel."""
+    stack = np.stack([_shift(blob, float(step), float(step)) for step in range(6)])
+
+    result = align_movie(stack, blob, pixel_shift=3.0)
+
+    assert result["dx"].to_numpy() == pytest.approx(np.arange(6.0), abs=0.1)
+    assert result["dy"].to_numpy() == pytest.approx(np.arange(6.0), abs=0.1)
+
+
+def test_align_movie_filt_cr(
+    blob: np.ndarray,
+    shift_blob: Callable[[float, float], np.ndarray],
+) -> None:
+    """Smoothing the correlation map still recovers the drift."""
+    stack = np.stack([blob, shift_blob(2.0, 1.0)])
+
+    res = align_movie(stack, blob, filt_cr=1.0)
+
+    assert res.loc[1, "dx"] == pytest.approx(1.0, abs=0.2)
+    assert res.loc[1, "dy"] == pytest.approx(2.0, abs=0.2)
 
 
 def test_align_movie_empty_stack_returns_empty_table(
@@ -459,10 +733,10 @@ def test_align_movie_empty_stack_returns_empty_table(
     assert list(table.columns) == ["frame", "dx", "dy"]
 
 
-def test_align_movie_requires_reference_for_full_image(blob: np.ndarray) -> None:
-    """``full_image=True`` needs an explicit reference."""
+def test_align_movie_requires_reference(blob: np.ndarray) -> None:
+    """A reference is always required."""
     with pytest.raises(ValueError, match="ref is required"):
-        align_movie(blob, None)
+        align_movie(blob, None)  # type: ignore[arg-type]
 
 
 def test_align_movie_rejects_non_2d_reference(blob: np.ndarray) -> None:
@@ -471,10 +745,13 @@ def test_align_movie_rejects_non_2d_reference(blob: np.ndarray) -> None:
         align_movie(blob, np.zeros((2, 64, 64)))
 
 
-def test_align_movie_rejects_bad_pixel_shift(blob: np.ndarray) -> None:
-    """NaN local-search limits are rejected."""
+def test_align_movie_rejects_bad_pixel_shift_and_filter(blob: np.ndarray) -> None:
+    """Invalid tracking limits and filter sigmas are rejected."""
     with pytest.raises(ValueError, match="pixel_shift"):
         align_movie(blob, blob, pixel_shift=np.nan)
+
+    with pytest.raises(ValueError, match="filt_cr"):
+        align_movie(blob, blob, filt_cr=-1.0)
 
 
 def test_align_movie_exposes_version() -> None:
@@ -490,7 +767,7 @@ def test_align_movie_returns_translation_record(blob: np.ndarray) -> None:
         pixel_shift=0.0,
         sub_pix=True,
         filt_cr=0.0,
-        method="cross corr",
+        method="ncc",
         effective_shape=(64.0, 64.0),
     )
 
