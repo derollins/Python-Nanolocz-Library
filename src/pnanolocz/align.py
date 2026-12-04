@@ -494,7 +494,7 @@ def _fft_shifts(
     upsample_factor: int = 100,
 ) -> tuple[FloatArray, FloatArray]:
     """
-    Return per-frame ``(x, y)`` displacements from FFT phase correlation.
+    Return per-frame ``(x, y)`` displacements from FFT cross-correlation.
 
     ``ref`` must have the same shape as the frames; the public functions
     enforce that.
@@ -590,8 +590,8 @@ def align_trans(
     sub_pix : bool, default True
         Enable sub-pixel refinement for ``'ncc'``.
     method : {'ncc', 'fft'}, default 'ncc'
-        Correlation method: normalized cross-correlation or FFT phase
-        correlation.
+        Correlation method: normalized cross-correlation or FFT
+        cross-correlation.
 
     Returns
     -------
@@ -922,20 +922,20 @@ def align_rot(
     Returns
     -------
     pandas.DataFrame
-        One row per target frame with columns ``frame, angle`` (0-based
+        One row per frame with columns ``frame, angle`` (0-based
         frames and degrees).  ``angle`` is the rotation to apply to
-        ``target`` to align it with ``ref``; it has the opposite sign to the
-        rotation already applied to the target.
+        ``img`` to align it with ``ref``; it has the opposite sign to the
+        rotation already applied to the frame.
 
     Raises
     ------
     ValueError
-        If the target and reference shapes differ, the angle range is invalid,
+        If the image and reference shapes differ, the angle range is invalid,
         or ``'polar'`` is used with a range outside ``[-180, 180]``.
 
     Notes
     -----
-    ``'rotate'`` rotates ``target`` across ``angle_range`` and takes the angle
+    ``'rotate'`` rotates ``img`` across ``angle_range`` and takes the angle
     with the highest Pearson correlation, refined by cubic interpolation of the
     scan.  The scan step is 0.2 degrees when the range spans at most 20
     degrees, otherwise 0.5 degrees, so the default +/-180 degree range rotates
