@@ -30,11 +30,13 @@ from pnanolocz.align import (
     _validate_pixel_shift,
     _validate_ref_origin,
     _zoom_peak_offset,
+    align_iterate,
     align_movie,
     align_rot,
     align_trans,
     im_to_polar,
 )
+from pnanolocz.construct_particle_stack import construct_particle_stack
 
 # --- helpers and fixtures ------------------------------------------------
 
@@ -774,3 +776,253 @@ def test_align_movie_returns_translation_record(blob: np.ndarray) -> None:
     assert isinstance(record, Translation)
     assert list(record.as_dict()) == ["frame", "dx", "dy"]
     assert len(record) == 2
+
+
+# --- iterative alignment -------------------------------------------------
+
+
+def _iterate_frame(shape: tuple[int, int] = (64, 64)) -> np.ndarray:
+    """Return a full frame with an asymmetric particle at (32, 32)."""
+    img = np.zeros(shape, dtype=np.float64)
+    img[22:44, 26:33] = 1.0
+    img[38:44, 26:54] = 0.8
+    img[12:18, 44:50] = 0.6
+    return gaussian_filter(img, sigma=1.0)
+
+
+def _centred_particle() -> np.ndarray:
+    """Return the 21x21 crop of the asymmetric particle, centred."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame({"x": [32.0], "y": [32.0], "frame": [0.0]})
+    return construct_particle_stack(frame, np.zeros((1, 21, 21)), locs, xtra=0)[0]
+
+
+def _frame_and_locs() -> tuple[np.ndarray, pd.DataFrame]:
+    """Return a full frame and a one-particle table pointing at it."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame({"x": [32.0], "y": [32.0], "frame": [0], "angle": [0.0]})
+    return frame, locs
+
+
+def test_align_iterate_zero_iterations_returns_inputs() -> None:
+    """No passes returns the particle stack, table and reference unchanged."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    stack, table, ref = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    assert stack.shape == particles.shape
+    assert np.allclose(stack, particles)
+    assert np.allclose(ref, reference)
+    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert table.index.tolist() == [0]
+    assert table.loc[0, "frame"] == 0
+    assert table.loc[0, "x"] == pytest.approx(32.0)
+    assert table.loc[0, "y"] == pytest.approx(32.0)
+
+
+def test_align_iterate_translation_pass_leaves_centred_particle_alone() -> None:
+    """A centred, unrotated particle needs no translation."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+    )
+
+    assert stack.shape == particles.shape
+    assert table.loc[0, "x"] == pytest.approx(32.0, abs=0.5)
+    assert table.loc[0, "y"] == pytest.approx(32.0, abs=0.5)
+
+
+def test_align_iterate_rotation_pass_leaves_aligned_particle_alone() -> None:
+    """An already aligned particle needs no rotation."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=1,
+        max_rotation=20.0,
+    )
+
+    assert stack.shape == particles.shape
+    assert table.loc[0, "angle"] == pytest.approx(0.0, abs=1.0)
+
+
+def test_align_iterate_table_uses_particle_index() -> None:
+    """The table index is the particle id and columns are named."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame(
+        {
+            "x": [32.0, 32.0],
+            "y": [32.0, 32.0],
+            "frame": [0, 0],
+            "angle": [0.0, 0.0],
+        }
+    )
+    particles = np.stack([_centred_particle(), _centred_particle()])
+    reference = _centred_particle()
+
+    _, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    assert table.index.tolist() == [0, 1]
+    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert table["frame"].tolist() == [0, 0]
+
+
+def test_align_iterate_missing_angle_defaults_to_zero() -> None:
+    """An absent angle column is treated as zero rotation."""
+    frame, locs = _frame_and_locs()
+    locs = locs.drop(columns=["angle"])
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    _, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    assert table.loc[0, "angle"] == 0.0
+
+
+def test_align_iterate_empty_particles() -> None:
+    """No particles returns an empty stack and table."""
+    frame, _ = _frame_and_locs()
+    locs = pd.DataFrame({"x": [], "y": [], "frame": [], "angle": []})
+    particles = np.zeros((0, 21, 21))
+    reference = _centred_particle()
+
+    stack, table, ref = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=1,
+    )
+
+    assert stack.shape == (0, 21, 21)
+    assert table.empty
+    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert np.allclose(ref, reference)
+
+
+def test_align_iterate_rejects_non_dataframe() -> None:
+    """The localisation table must be a DataFrame."""
+    frame, _ = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(TypeError, match="pandas DataFrame"):
+        align_iterate(frame, particles, reference, np.zeros((1, 8)))
+
+
+def test_align_iterate_rejects_missing_columns() -> None:
+    """Required columns are validated."""
+    frame, _ = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+    locs = pd.DataFrame({"x": [32.0], "frame": [0]})
+
+    with pytest.raises(ValueError, match="missing required columns"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_rejects_bad_iterations() -> None:
+    """Iteration counts must be non-negative integers."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="must be an integer"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            translation_iterations=1.5,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="must be non-negative"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            rotation_iterations=-1,
+        )
+
+
+def test_align_iterate_rejects_mismatched_reference() -> None:
+    """The reference must match the particle crop shape."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = np.zeros((20, 20))
+
+    with pytest.raises(ValueError, match="same shape"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_rejects_locs_length_mismatch() -> None:
+    """The number of rows must match the particle images."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle(), _centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="rows must match"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_rejects_wide_polar_range() -> None:
+    """Polar rotation is limited to 180 degrees."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="up to 180"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            translation_iterations=0,
+            rotation_iterations=1,
+            rotation_method="polar",
+            max_rotation=200.0,
+        )
+
+
+def test_align_iterate_exposes_version() -> None:
+    """The public entry point carries a version."""
+    assert align_iterate.__version__ == "0.1.0"
