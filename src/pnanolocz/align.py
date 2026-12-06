@@ -1,10 +1,9 @@
 """
 Image and movie alignment for AFM workflows.
 
-This module ports NanoLocz ``align_trans.m``, ``align_rot.m``,
-``align_movie.m`` and ``align_iterate.m``.  It estimates per-frame translation,
-per-frame rotation, and movie drift between an image/stack and a reference
-image, and iteratively aligns particle crops.
+This module ports NanoLocz ``align_trans.m``, ``align_rot.m`` and
+``align_movie.m``.  It estimates per-frame translation, per-frame rotation,
+and movie drift between an image/stack and a reference image.
 
 Conventions
 -----------
@@ -61,17 +60,10 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd  # type: ignore  # stubs optional; suppress import-untyped
 from scipy.interpolate import interp1d
-from scipy.ndimage import (
-    gaussian_filter,
-    map_coordinates,
-    rotate,
-    shift as scipy_shift,
-    zoom,
-)
+from scipy.ndimage import gaussian_filter, map_coordinates, rotate, zoom
 from scipy.optimize import minimize_scalar
 from skimage.registration import phase_cross_correlation
 
-from pnanolocz.construct_particle_stack import construct_particle_stack
 from pnanolocz.correlation import normxcorr2
 
 FloatArray = np.ndarray[Any, np.dtype[np.float64]]
@@ -1132,277 +1124,6 @@ def align_movie(
     return pd.DataFrame(result.as_dict())
 
 
-def _threshold_pair(
-    stack: FloatArray,
-    ref: FloatArray,
-    threshold: float,
-) -> tuple[FloatArray, FloatArray]:
-    """Return thresholded copies used for estimation, or the originals."""
-    if threshold <= 0.0:
-        return stack, ref
-    return (
-        np.asarray(np.where(stack > threshold, stack, 0.0), dtype=np.float64),
-        np.asarray(np.where(ref > threshold, ref, 0.0), dtype=np.float64),
-    )
-
-
-def _translate_stack(
-    stack: FloatArray,
-    x: FloatArray,
-    y: FloatArray,
-) -> FloatArray:
-    """Apply MATLAB ``imtranslate(frame, [-x, -y])`` to every particle."""
-    out = np.empty_like(stack, dtype=np.float64)
-    for idx in range(stack.shape[0]):
-        out[idx] = scipy_shift(
-            stack[idx],
-            shift=(-float(y[idx]), -float(x[idx])),
-            order=1,
-            mode="constant",
-            cval=0.0,
-            prefilter=False,
-        )
-    return np.asarray(out, dtype=np.float64)
-
-
-def _rotate_stack(stack: FloatArray, angles: FloatArray) -> FloatArray:
-    """Apply MATLAB ``imrotate(frame, angle, 'crop')`` to every particle."""
-    out = np.empty_like(stack, dtype=np.float64)
-    for idx in range(stack.shape[0]):
-        out[idx] = rotate(
-            stack[idx],
-            angle=float(angles[idx]),
-            reshape=False,
-            order=3,
-            mode="constant",
-            cval=0.0,
-            prefilter=True,
-        )
-    return np.asarray(out, dtype=np.float64)
-
-
-def _validate_iterations(value: int, name: str) -> int:
-    """Validate an iteration count."""
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be an integer")
-    if int(value) < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return int(value)
-
-
-def align_iterate(
-    full_image: Array,
-    particle_images: Array,
-    reference: Array,
-    locs: pd.DataFrame,
-    *,
-    translation_iterations: int = 2,
-    translation_method: CorrelationMethod = "ncc",
-    max_translation: float = 5.0,
-    rotation_iterations: int = 2,
-    rotation_method: RotationMethod = "rotate",
-    max_rotation: float = 10.0,
-    threshold: float = 0.0,
-    update_reference: bool = True,
-) -> tuple[FloatArray, pd.DataFrame, FloatArray]:
-    """
-    Iteratively align particle crops to a reference.
-
-    Each iteration estimates translation and/or rotation on the current
-    particle stack, applies it, and rebuilds the crops from ``full_image``
-    with the updated localisations.
-
-    Parameters
-    ----------
-    full_image : ndarray
-        Original image or frame-first stack ``(frames, rows, cols)`` used to
-        rebuild the particle crops.
-    particle_images : ndarray
-        2D image or particle-first stack ``(particles, rows, cols)``.
-    reference : ndarray
-        2D reference image, with the same shape as the particle crops.
-    locs : pandas.DataFrame
-        Detector-style table with columns ``x``, ``y``, ``frame`` and
-        optionally ``angle`` (degrees).  Coordinates and frame numbers are
-        0-based.
-    translation_iterations : int, default 2
-        Number of translation passes.
-    translation_method : {'ncc', 'fft'}, default 'ncc'
-        Correlation method passed to the translation stage.
-    max_translation : float, default 5.0
-        Local-search drift limit for each translation pass.
-    rotation_iterations : int, default 2
-        Number of rotation passes.
-    rotation_method : {'rotate', 'polar'}, default 'rotate'
-        Rotation method passed to the rotation stage.
-    max_rotation : float, default 10.0
-        Rotation search range is ``(-max_rotation, max_rotation)``.
-    threshold : float, default 0.0
-        Height threshold used for transform estimation.  A value of ``0``
-        disables thresholding.  When positive, values at or below the
-        threshold are treated as zero during estimation.  Transforms are
-        applied to the unthresholded stack.
-    update_reference : bool, default True
-        Replace the reference with the mean aligned particle image after each
-        pass.
-
-    Returns
-    -------
-    stack : ndarray
-        Aligned particle stack ``(particles, rows, cols)``.
-    alignment : pandas.DataFrame
-        One row per particle with columns ``frame, x, y, angle`` and the
-        particle id as the index.
-    reference : ndarray
-        Final 2D reference image.
-
-    Raises
-    ------
-    TypeError
-        If ``locs`` is not a :class:`pandas.DataFrame`.
-    ValueError
-        If required columns are missing, shapes or row counts mismatch, or an
-        argument is invalid.
-
-    Notes
-    -----
-    The transforms are estimated with the private array-based stages
-    (``_align_translation`` and ``_align_rotation``), not the public
-    DataFrame-returning functions.
-    """
-    if not isinstance(locs, pd.DataFrame):
-        raise TypeError("locs must be a pandas DataFrame with x, y and frame columns")
-
-    missing = {"x", "y", "frame"} - set(locs.columns)
-    if missing:
-        raise ValueError(
-            "locs is missing required columns: " + ", ".join(sorted(missing))
-        )
-
-    translation_count = _validate_iterations(
-        translation_iterations, "translation_iterations"
-    )
-    rotation_count = _validate_iterations(rotation_iterations, "rotation_iterations")
-
-    shift_limit = float(max_translation)
-    if not np.isfinite(shift_limit) or shift_limit < 0.0:
-        raise ValueError("max_translation must be finite and non-negative")
-
-    angle_limit = float(max_rotation)
-    if rotation_count > 0 and (not np.isfinite(angle_limit) or angle_limit <= 0.0):
-        raise ValueError("max_rotation must be finite and positive")
-
-    threshold_value = float(threshold)
-    if not np.isfinite(threshold_value) or threshold_value < 0.0:
-        raise ValueError("threshold must be finite and non-negative")
-
-    trans_key = _method_key(translation_method, {"ncc", "fft"})
-    rot_key = _method_key(rotation_method, {"rotate", "polar"})
-    if rot_key == "polar" and angle_limit > 180.0:
-        raise ValueError(
-            "rotation_method='polar' supports max_rotation up to 180 degrees"
-        )
-
-    full_stack = _as_stack(full_image, name="full_image")
-    stack = _as_stack(particle_images, name="particle_images")
-    ref_current = _as_image(reference)
-    if ref_current.shape != stack.shape[1:]:
-        raise ValueError(
-            "reference must have the same shape as the particle images, "
-            f"got ref {ref_current.shape} and particles {stack.shape[1:]}"
-        )
-    if len(locs) != stack.shape[0]:
-        raise ValueError("locs rows must match the particle images")
-
-    x_current = locs["x"].to_numpy(dtype=np.float64)
-    y_current = locs["y"].to_numpy(dtype=np.float64)
-    frame_values = locs["frame"].to_numpy(dtype=np.float64)
-    if not np.isfinite(x_current).all() or not np.isfinite(y_current).all():
-        raise ValueError("locs x and y must be finite")
-    if not np.isfinite(frame_values).all():
-        raise ValueError("locs frame index must be finite")
-    rounded_frame = np.rint(frame_values)
-    if not np.array_equal(frame_values, rounded_frame):
-        raise ValueError("locs frame index must be an integer")
-    if np.any(frame_values < 0):
-        raise ValueError("locs frame index must be non-negative")
-    frame_index = rounded_frame.astype(np.intp)
-
-    if "angle" in locs.columns:
-        angle_current = np.nan_to_num(
-            locs["angle"].to_numpy(dtype=np.float64),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-    else:
-        angle_current = np.zeros(len(locs), dtype=np.float64)
-
-    stack = np.asarray(stack, dtype=np.float64).copy()
-    x_current = x_current.copy()
-    y_current = y_current.copy()
-    angle_current = angle_current.copy()
-
-    translation_done = 0
-    rotation_done = 0
-    while translation_done < translation_count or rotation_done < rotation_count:
-        if translation_done < translation_count:
-            translation_done += 1
-            measure_stack, measure_ref = _threshold_pair(
-                stack, ref_current, threshold_value
-            )
-            translation = _align_translation(
-                measure_stack,
-                measure_ref,
-                pixel_shift=shift_limit,
-                sub_pix=True,
-                method=trans_key,
-            )
-            stack = _translate_stack(stack, translation.dx, translation.dy)
-            x_current = x_current + translation.dx
-            y_current = y_current + translation.dy
-
-        if rotation_done < rotation_count:
-            rotation_done += 1
-            measure_stack, measure_ref = _threshold_pair(
-                stack, ref_current, threshold_value
-            )
-            rotation = _align_rotation(
-                measure_stack,
-                measure_ref,
-                angle_range=(-angle_limit, angle_limit),
-                method=rot_key,
-            )
-            stack = _rotate_stack(stack, rotation.angle)
-            angle_current = angle_current + rotation.angle
-
-        current_locs = pd.DataFrame(
-            {
-                "x": x_current,
-                "y": y_current,
-                "frame": frame_index.astype(np.float64),
-                "angle": angle_current,
-            }
-        )
-        rebuilt = construct_particle_stack(full_stack, stack, current_locs)
-        stack = _as_stack(rebuilt, name="construct_particle_stack result")
-
-        if update_reference and stack.shape[0] > 0:
-            ref_current = np.asarray(np.mean(stack, axis=0), dtype=np.float64)
-
-    alignment = pd.DataFrame(
-        {
-            "frame": frame_index,
-            "x": x_current,
-            "y": y_current,
-            "angle": angle_current,
-        },
-        index=locs.index.copy(),
-    )
-    return np.asarray(stack, dtype=np.float64), alignment, ref_current
-
-
-align_iterate.__version__ = "0.1.0"  # type: ignore[attr-defined]
 align_trans.__version__ = "0.1.0"  # type: ignore[attr-defined]
 align_rot.__version__ = "0.1.0"  # type: ignore[attr-defined]
 align_movie.__version__ = "0.1.0"  # type: ignore[attr-defined]
@@ -1413,7 +1134,6 @@ __all__ = [
     "TRANSLATION_COLUMNS",
     "Rotation",
     "Translation",
-    "align_iterate",
     "align_movie",
     "align_rot",
     "align_trans",
