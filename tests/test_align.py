@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 from scipy.ndimage import gaussian_filter, rotate, shift as scipy_shift
 
+import pnanolocz.align as align_module
 from pnanolocz.align import (
     ROTATION_COLUMNS,
     TRANSLATION_COLUMNS,
@@ -25,6 +26,7 @@ from pnanolocz.align import (
     _parabolic_offset,
     _peak_abs,
     _peak_max,
+    _threshold_pair,
     _validate_angle_range,
     _validate_filt_cr,
     _validate_pixel_shift,
@@ -935,6 +937,10 @@ def test_align_iterate_empty_particles() -> None:
     assert stack.shape == (0, 21, 21)
     assert table.empty
     assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert table["frame"].dtype == np.dtype(np.intp)
+    assert table["x"].dtype == np.dtype(np.float64)
+    assert table["angle"].dtype == np.dtype(np.float64)
+    assert len(table.index) == 0
     assert np.allclose(ref, reference)
 
 
@@ -1021,6 +1027,228 @@ def test_align_iterate_rejects_wide_polar_range() -> None:
             rotation_method="polar",
             max_rotation=200.0,
         )
+
+
+def test_align_iterate_threshold_only_masks_estimation_copies() -> None:
+    """A positive threshold masks the estimation copies, not the result."""
+    frame, locs = _frame_and_locs()
+    locs_before = locs.copy(deep=True)
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+    particles_before = particles.copy()
+    reference_before = reference.copy()
+
+    stack, _, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+        threshold=0.5,
+    )
+
+    # The caller's inputs are never modified in place.
+    pd.testing.assert_frame_equal(locs, locs_before)
+    np.testing.assert_array_equal(particles, particles_before)
+    np.testing.assert_array_equal(reference, reference_before)
+    # The final stack is rebuilt from the unthresholded full image, so nonzero
+    # values at or below the threshold survive instead of being clipped away.
+    assert np.any((stack > 0.0) & (stack <= 0.5))
+    assert stack.max() > 0.5
+
+
+def test_align_iterate_estimates_on_thresholded_arrays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The transform stage receives the thresholded copies, not the inputs."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+    expected_stack, expected_ref = _threshold_pair(particles, reference, 0.5)
+    captured: dict[str, np.ndarray] = {}
+
+    real = align_module._align_translation
+
+    def spy(stack: np.ndarray, ref: np.ndarray, **kwargs: object) -> Translation:
+        captured["stack"] = np.array(stack, copy=True)
+        captured["ref"] = np.array(ref, copy=True)
+        return real(stack, ref, **kwargs)
+
+    monkeypatch.setattr(align_module, "_align_translation", spy)
+    align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+        threshold=0.5,
+    )
+
+    np.testing.assert_array_equal(captured["stack"], expected_stack)
+    np.testing.assert_array_equal(captured["ref"], expected_ref)
+    # If the thresholding call were dropped, the spy would see the raw stack.
+    assert not np.array_equal(captured["stack"], particles)
+
+
+def test_align_iterate_preserves_detector_index() -> None:
+    """The alignment table keeps the detector's stable particle ids."""
+    frame, _ = _frame_and_locs()
+    locs = pd.DataFrame(
+        {
+            "x": [32.0, 32.0, 32.0],
+            "y": [32.0, 32.0, 32.0],
+            "frame": [0, 0, 0],
+            "angle": [0.0, 0.0, 0.0],
+        },
+        index=[3, 7, 12],
+    )
+    particles = np.stack([_centred_particle()] * len(locs))
+    reference = _centred_particle()
+
+    _, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    pd.testing.assert_index_equal(table.index, locs.index)
+    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert table["frame"].dtype == np.dtype(np.intp)
+    assert table["x"].dtype == np.dtype(np.float64)
+    assert table["angle"].dtype == np.dtype(np.float64)
+
+
+@pytest.mark.parametrize("threshold", [0.0, -1.0])
+def test_threshold_pair_nonpositive_threshold_returns_inputs(
+    threshold: float,
+) -> None:
+    """A non-positive threshold disables masking and returns the inputs."""
+    stack = np.array([[[-1.0, 0.0, 1.0]]], dtype=np.float64)
+    ref = np.array([[0.5, 2.0]], dtype=np.float64)
+
+    masked_stack, masked_ref = _threshold_pair(stack, ref, threshold)
+
+    assert masked_stack is stack
+    assert masked_ref is ref
+
+
+def test_threshold_pair_masks_values_at_or_below_threshold() -> None:
+    """Values at or below the threshold are zeroed; larger ones are kept."""
+    stack = np.array([[[0.0, 0.5, 1.0], [2.0, -1.0, 0.25]]], dtype=np.float64)
+    ref = np.array([[0.0, 1.0], [0.5, 2.0]], dtype=np.float64)
+    stack_before = stack.copy()
+    ref_before = ref.copy()
+
+    masked_stack, masked_ref = _threshold_pair(stack, ref, 0.5)
+
+    np.testing.assert_array_equal(
+        masked_stack,
+        np.array([[[0.0, 0.0, 1.0], [2.0, 0.0, 0.0]]]),
+    )
+    np.testing.assert_array_equal(masked_ref, np.array([[0.0, 1.0], [0.0, 2.0]]))
+    np.testing.assert_array_equal(stack, stack_before)
+    np.testing.assert_array_equal(ref, ref_before)
+
+
+@pytest.mark.parametrize("value", [-1.0, np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_bad_max_translation(value: float) -> None:
+    """``max_translation`` must be finite and non-negative."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(
+        ValueError, match="max_translation must be finite and non-negative"
+    ):
+        align_iterate(frame, particles, reference, locs, max_translation=value)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_bad_max_rotation(value: float) -> None:
+    """``max_rotation`` must be finite and positive when rotation runs."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="max_rotation must be finite and positive"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            rotation_iterations=1,
+            max_rotation=value,
+        )
+
+
+@pytest.mark.parametrize("value", [-1.0, np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_bad_threshold(value: float) -> None:
+    """``threshold`` must be finite and non-negative."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="threshold must be finite and non-negative"):
+        align_iterate(frame, particles, reference, locs, threshold=value)
+
+
+@pytest.mark.parametrize("column", ["x", "y"])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_nonfinite_locs_coordinates(
+    column: str, value: float
+) -> None:
+    """``locs`` x and y coordinates must be finite."""
+    frame, locs = _frame_and_locs()
+    locs.loc[0, column] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs x and y must be finite"):
+        align_iterate(frame, particles, reference, locs)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_nonfinite_frame(value: float) -> None:
+    """``locs`` frame indices must be finite."""
+    frame, locs = _frame_and_locs()
+    locs["frame"] = locs["frame"].astype(np.float64)
+    locs.loc[0, "frame"] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs frame index must be finite"):
+        align_iterate(frame, particles, reference, locs)
+
+
+@pytest.mark.parametrize("value", [0.5, 1.25])
+def test_align_iterate_rejects_fractional_frame(value: float) -> None:
+    """``locs`` frame indices must be whole numbers."""
+    frame, locs = _frame_and_locs()
+    locs["frame"] = locs["frame"].astype(np.float64)
+    locs.loc[0, "frame"] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs frame index must be an integer"):
+        align_iterate(frame, particles, reference, locs)
+
+
+@pytest.mark.parametrize("value", [-1.0, -2.0])
+def test_align_iterate_rejects_negative_frame(value: float) -> None:
+    """``locs`` frame indices must be non-negative."""
+    frame, locs = _frame_and_locs()
+    locs["frame"] = locs["frame"].astype(np.float64)
+    locs.loc[0, "frame"] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs frame index must be non-negative"):
+        align_iterate(frame, particles, reference, locs)
 
 
 def test_align_iterate_exposes_version() -> None:

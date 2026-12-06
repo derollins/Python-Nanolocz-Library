@@ -1238,8 +1238,10 @@ def align_iterate(
     max_rotation : float, default 10.0
         Rotation search range is ``(-max_rotation, max_rotation)``.
     threshold : float, default 0.0
-        Values at or below this threshold are treated as 0 while estimating
-        the transforms; the transforms are applied to the unthresholded stack.
+        Height threshold used for transform estimation.  A value of ``0``
+        disables thresholding.  When positive, values at or below the
+        threshold are treated as zero during estimation.  Transforms are
+        applied to the unthresholded stack.
     update_reference : bool, default True
         Replace the reference with the mean aligned particle image after each
         pass.
@@ -1394,7 +1396,8 @@ def align_iterate(
             "x": x_current,
             "y": y_current,
             "angle": angle_current,
-        }
+        },
+        index=locs.index.copy(),
     )
     return np.asarray(stack, dtype=np.float64), alignment, ref_current
 
