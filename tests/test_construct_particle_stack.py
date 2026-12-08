@@ -166,25 +166,17 @@ def test_2d_particle_image_returns_3d() -> None:
     assert result.shape == (1, 21, 21)
 
 
-def test_rotates_by_stored_angle() -> None:
-    """The stored angle changes the crop orientation."""
-    frame = np.zeros((64, 64), dtype=np.float64)
-    frame[30:52, 34:41] = 1.0
-    frame[46:52, 34:62] = 0.8
-    frame[20:26, 52:58] = 0.6
+@pytest.mark.parametrize("quick", [False, True])
+def test_rotates_by_stored_angle(quick: bool) -> None:
+    """A positive angle rotates the crop anticlockwise, in both branches."""
+    yy, xx = np.mgrid[:64, :64]
+    frame = np.exp(-((yy - 32) ** 2 + (xx - 38) ** 2) / 2.0)  # spot 6 px right of (32, 32)
+    locs = _locs([(32.0, 32.0, 0.0, 90.0)])
+    
+    crop = construct_particle_stack(frame, np.zeros((21, 21)), locs, quick=quick)[0]
 
-    particle = np.zeros((21, 21), dtype=np.float64)
-    particle[5:15, 8:12] = 1.0
-    particle[14:18, 12:19] = 0.5
-
-    locs0 = _locs([(32.0, 32.0, 0.0, 0.0)])
-    locs90 = _locs([(32.0, 32.0, 0.0, 90.0)])
-
-    zero = construct_particle_stack(frame, particle, locs0)
-    rotated = construct_particle_stack(frame, particle, locs90)
-
-    assert zero.shape == rotated.shape == (1, 21, 21)
-    assert not np.allclose(zero, rotated)
+    # 6 px above the crop centre (10, 10)
+    assert np.unravel_index(np.argmax(crop), crop.shape) == (4, 10)
 
 
 def test_out_of_range_frame_falls_back() -> None:
