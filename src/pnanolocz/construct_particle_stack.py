@@ -238,10 +238,14 @@ particle_images : ndarray
 
     Notes
     -----
-    A particle at ``(x, y)`` is placed at the centre pixel of the crop; for a
-    21x21 crop that is index ``(10, 10)``.  Fractional coordinates are applied
-    as a sub-pixel shift, and ``angle`` is the rotation already stored for the
-    particle.
+    Each particle is placed at the centre pixel of its crop,
+    ``(rows // 2, cols // 2)``: ``(10, 10)`` for both a 21x21 and a 20x20
+    crop.  Fractional coordinates are applied as a sub-pixel shift.
+
+    Areas of the crop outside the image are filled with 0, as are NaN/inf
+    pixels.  A missing or NaN ``angle`` counts as 0.  If a particle's ``frame``
+    is not in ``image_target``, its image from ``particle_images`` is used
+    instead.
     """
     if not isinstance(locs, pd.DataFrame):
         raise TypeError("locs must be a pandas DataFrame with x, y and frame columns")
