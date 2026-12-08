@@ -214,9 +214,11 @@ particle_images : ndarray
         A particle's image is used instead of a crop when its ``frame`` is not
         in ``image_target``.
     locs : pandas.DataFrame
-        Detector-style table with columns ``x``, ``y``, ``frame`` and
-        optionally ``angle`` (degrees).  Coordinates and frame numbers are
-        0-based.
+        Detector table with columns ``x``, ``y``, ``frame`` and optionally
+        ``angle``.  Coordinates and frame numbers are 0-based.  ``angle`` is
+        the rotation in degrees applied to each crop, positive = anticlockwise
+        (as MATLAB ``imrotate``); it is the detector's ``angle`` column, which
+        ``align_iterate`` updates.  Other columns are ignored.
     quick : bool, default False
         Faster transform: linear instead of cubic interpolation for the
         sub-pixel shift (MATLAB's quick branch).  MATLAB uses it for the first
