@@ -215,8 +215,9 @@ particle_images : ndarray
         optionally ``angle`` (degrees).  Coordinates and frame numbers are
         0-based.
     quick : bool, default False
-        Use the MATLAB quick transform branch (nearest neighbour, positive
-        rotation angle).
+        Faster transform: linear instead of cubic interpolation for the
+        sub-pixel shift (MATLAB's quick branch).  MATLAB uses it for the first
+        stack after detection; ``align_iterate`` uses the default.
     xtra : int, default 20
         Extra border used while rotating, trimmed from the final crop.
 
