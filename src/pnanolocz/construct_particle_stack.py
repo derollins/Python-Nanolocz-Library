@@ -188,7 +188,12 @@ def _construct_particle_stack(
 
 def construct_particle_stack(
     image_target: Array,
-    particle_images: Array,
+particle_images : ndarray
+        Either a 2D template, which sets the crop size and is reused for every
+        particle (the usual first call after detection), or one image per
+        particle ``(particles, rows, cols)``, which must match ``len(locs)``.
+        A particle's image is used instead of a crop when its ``frame`` is not
+        in ``image_target``.
     locs: pd.DataFrame,
     *,
     quick: bool = False,
