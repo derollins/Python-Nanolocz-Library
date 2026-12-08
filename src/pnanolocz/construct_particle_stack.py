@@ -207,10 +207,12 @@ particle_images : ndarray
     ----------
     image_target : ndarray
         Full AFM image or frame-first stack ``(frames, rows, cols)``.
-    particle_images : ndarray
-        2D image or particle-first stack ``(particles, rows, cols)``.  Its
-        spatial shape sets the crop size, and it is the fallback when a
-        localisation points outside the movie.
+particle_images : ndarray
+        Either a 2D template, which sets the crop size and is reused for every
+        particle (the usual first call after detection), or one image per
+        particle ``(particles, rows, cols)``, which must match ``len(locs)``.
+        A particle's image is used instead of a crop when its ``frame`` is not
+        in ``image_target``.
     locs : pandas.DataFrame
         Detector-style table with columns ``x``, ``y``, ``frame`` and
         optionally ``angle`` (degrees).  Coordinates and frame numbers are
