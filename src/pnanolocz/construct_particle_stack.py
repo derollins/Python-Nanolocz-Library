@@ -13,8 +13,8 @@ Conventions
 - ``particle_images`` is a 2D image or particle-first
   ``(particles, rows, cols)`` stack; its spatial shape is the crop shape.
 - Coordinates and frame numbers are 0-based, matching the detector table.
-- A 2D ``particle_images`` is treated as one particle, but the result is always
-  3D so no particle is dropped.
+- A 2D ``particle_images`` is a template used for every particle; the result
+  always has one crop per row of ``locs``.
 
 Localisation table
 ------------------
