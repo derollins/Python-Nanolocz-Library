@@ -24,7 +24,8 @@ particle and the columns:
     x      -> 0-based column coordinate
     y      -> 0-based row coordinate
     frame  -> 0-based frame index
-    angle  -> particle rotation in degrees (optional; 0 when absent)
+ angle  -> rotation in degrees applied to the crop, positive = anticlockwise
+              (as MATLAB ``imrotate``); optional, 0 when absent
 """
 
 from __future__ import annotations
