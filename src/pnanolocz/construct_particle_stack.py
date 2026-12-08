@@ -90,11 +90,11 @@ def _transform_particle_crop(
     *,
     quick: bool,
 ) -> FloatArray:
-    """Rotate and sub-pixel-shift a particle crop in place.
+    """Return the crop rotated by ``angle_degrees`` and shifted by the sub-pixel offset.
 
-    The precise branch rotates by ``-angle``, matching MATLAB's rigid
-    transform; the quick branch rotates by ``+angle`` with nearest-neighbour
-    interpolation.
+    A positive angle rotates anticlockwise on screen, as MATLAB ``imrotate``.
+    Both branches rotate with cubic interpolation; the quick branch uses linear
+    interpolation for the sub-pixel shift, as MATLAB ``imtranslate``.
     """
     arr = np.asarray(crop, dtype=np.float64)
 
