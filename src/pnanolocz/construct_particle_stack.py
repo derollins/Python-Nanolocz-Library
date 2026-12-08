@@ -219,7 +219,9 @@ particle_images : ndarray
         sub-pixel shift (MATLAB's quick branch).  MATLAB uses it for the first
         stack after detection; ``align_iterate`` uses the default.
     xtra : int, default 20
-        Extra border used while rotating, trimmed from the final crop.
+        Extra border in pixels cut around each crop before rotating, so the
+        rotated corners are filled with image data rather than zeros.  It is
+        trimmed from the result.
 
     Returns
     -------
