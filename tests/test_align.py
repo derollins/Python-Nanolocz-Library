@@ -824,7 +824,7 @@ def test_align_iterate_zero_iterations_returns_inputs() -> None:
     assert stack.shape == particles.shape
     assert np.allclose(stack, particles)
     assert np.allclose(ref, reference)
-    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
     assert table.index.tolist() == [0]
     assert table.loc[0, "frame"] == 0
     assert table.loc[0, "x"] == pytest.approx(32.0)
@@ -895,7 +895,7 @@ def test_align_iterate_table_uses_particle_index() -> None:
     )
 
     assert table.index.tolist() == [0, 1]
-    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
     assert table["frame"].tolist() == [0, 0]
 
 
@@ -936,7 +936,7 @@ def test_align_iterate_empty_particles() -> None:
 
     assert stack.shape == (0, 21, 21)
     assert table.empty
-    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
     assert table["frame"].dtype == np.dtype(np.intp)
     assert table["x"].dtype == np.dtype(np.float64)
     assert table["angle"].dtype == np.dtype(np.float64)
@@ -1117,10 +1117,49 @@ def test_align_iterate_preserves_detector_index() -> None:
     )
 
     pd.testing.assert_index_equal(table.index, locs.index)
-    assert list(table.columns) == ["frame", "x", "y", "angle"]
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
     assert table["frame"].dtype == np.dtype(np.intp)
     assert table["x"].dtype == np.dtype(np.float64)
     assert table["angle"].dtype == np.dtype(np.float64)
+
+
+def test_align_iterate_fallback_warning_reports_detector_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A particle pushed outside the image warns with its detector id, not a row."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame(
+        {
+            "x": [32.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [0.0],
+        },
+        index=[14],
+    )
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    # Force a deterministic out-of-bounds update instead of relying on a
+    # fragile correlation estimate at the image edge.
+    def push_out(stack: np.ndarray, ref: np.ndarray, **kwargs: object) -> Translation:
+        return Translation(
+            frame=np.array([0], dtype=np.intp),
+            dx=np.array([-40.0]),
+            dy=np.array([0.0]),
+        )
+
+    monkeypatch.setattr(align_module, "_align_translation", push_out)
+
+    with pytest.warns(RuntimeWarning, match=r"ids: \[14\]"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            translation_iterations=1,
+            rotation_iterations=0,
+        )
 
 
 @pytest.mark.parametrize("threshold", [0.0, -1.0])

@@ -1191,9 +1191,9 @@ def _validate_iterations(value: int, name: str) -> int:
 
 
 def align_iterate(
-    full_image: Array,
+    img: Array,
     particle_images: Array,
-    reference: Array,
+    ref: Array,
     locs: pd.DataFrame,
     *,
     translation_iterations: int = 2,
@@ -1209,17 +1209,17 @@ def align_iterate(
     Iteratively align particle crops to a reference.
 
     Each iteration estimates translation and/or rotation on the current
-    particle stack, applies it, and rebuilds the crops from ``full_image``
+    particle stack, applies it, and rebuilds the crops from ``img``
     with the updated localisations.
 
     Parameters
     ----------
-    full_image : ndarray
+    img : ndarray
         Original image or frame-first stack ``(frames, rows, cols)`` used to
         rebuild the particle crops.
     particle_images : ndarray
         2D image or particle-first stack ``(particles, rows, cols)``.
-    reference : ndarray
+    ref : ndarray
         2D reference image, with the same shape as the particle crops.
     locs : pandas.DataFrame
         Detector-style table with columns ``x``, ``y``, ``frame`` and
@@ -1230,7 +1230,8 @@ def align_iterate(
     translation_method : {'ncc', 'fft'}, default 'ncc'
         Correlation method passed to the translation stage.
     max_translation : float, default 5.0
-        Local-search drift limit for each translation pass.
+        Largest shift in pixels searched for each particle per translation pass
+        (MATLAB Maxdrift).
     rotation_iterations : int, default 2
         Number of rotation passes.
     rotation_method : {'rotate', 'polar'}, default 'rotate'
@@ -1251,9 +1252,9 @@ def align_iterate(
     stack : ndarray
         Aligned particle stack ``(particles, rows, cols)``.
     alignment : pandas.DataFrame
-        One row per particle with columns ``frame, x, y, angle`` and the
+        One row per particle with columns ``x, y, frame, angle`` and the
         particle id as the index.
-    reference : ndarray
+    ref : ndarray
         Final 2D reference image.
 
     Raises
@@ -1303,12 +1304,12 @@ def align_iterate(
             "rotation_method='polar' supports max_rotation up to 180 degrees"
         )
 
-    full_stack = _as_stack(full_image, name="full_image")
+    full_stack = _as_stack(img, name="img")
     stack = _as_stack(particle_images, name="particle_images")
-    ref_current = _as_image(reference)
+    ref_current = _as_image(ref)
     if ref_current.shape != stack.shape[1:]:
         raise ValueError(
-            "reference must have the same shape as the particle images, "
+            "ref must have the same shape as the particle images, "
             f"got ref {ref_current.shape} and particles {stack.shape[1:]}"
         )
     if len(locs) != stack.shape[0]:
@@ -1382,7 +1383,8 @@ def align_iterate(
                 "y": y_current,
                 "frame": frame_index.astype(np.float64),
                 "angle": angle_current,
-            }
+            },
+            index=locs.index,
         )
         rebuilt = construct_particle_stack(full_stack, stack, current_locs)
         stack = _as_stack(rebuilt, name="construct_particle_stack result")
@@ -1392,9 +1394,9 @@ def align_iterate(
 
     alignment = pd.DataFrame(
         {
-            "frame": frame_index,
             "x": x_current,
             "y": y_current,
+            "frame": frame_index,
             "angle": angle_current,
         },
         index=locs.index.copy(),
