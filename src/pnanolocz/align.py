@@ -71,7 +71,10 @@ from scipy.ndimage import (
 from scipy.optimize import minimize_scalar
 from skimage.registration import phase_cross_correlation
 
-from pnanolocz.construct_particle_stack import construct_particle_stack
+from pnanolocz.construct_particle_stack import (
+    _transform_particle_crop,
+    construct_particle_stack,
+)
 from pnanolocz.correlation import normxcorr2
 
 FloatArray = np.ndarray[Any, np.dtype[np.float64]]
@@ -1166,17 +1169,15 @@ def _translate_stack(
 
 
 def _rotate_stack(stack: FloatArray, angles: FloatArray) -> FloatArray:
-    """Apply MATLAB ``imrotate(frame, angle, 'crop')`` to every particle."""
+    """Apply MATLAB ``imrotate`` using the same integer centre as construct."""
     out = np.empty_like(stack, dtype=np.float64)
     for idx in range(stack.shape[0]):
-        out[idx] = rotate(
+        out[idx] = _transform_particle_crop(
             stack[idx],
-            angle=float(angles[idx]),
-            reshape=False,
-            order=3,
-            mode="constant",
-            cval=0.0,
-            prefilter=True,
+            angle_degrees=float(angles[idx]),
+            shift_y=0.0,
+            shift_x=0.0,
+            quick=False,
         )
     return np.asarray(out, dtype=np.float64)
 
@@ -1224,7 +1225,8 @@ def align_iterate(
     locs : pandas.DataFrame
         Detector-style table with columns ``x``, ``y``, ``frame`` and
         optionally ``angle`` (degrees).  Coordinates and frame numbers are
-        0-based.
+        0-based.  Positive angles represent anticlockwise rotation, following
+        MATLAB ``imrotate``; ``angle`` is the rotation applied to each crop.
     translation_iterations : int, default 2
         Number of translation passes.
     translation_method : {'ncc', 'fft'}, default 'ncc'

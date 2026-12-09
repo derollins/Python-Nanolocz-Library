@@ -31,6 +31,7 @@ from pnanolocz.align import (
     _parabolic_offset,
     _peak_abs,
     _peak_max,
+    _rotate_stack,
     _threshold_pair,
     _validate_angle_range,
     _validate_filt_cr,
@@ -1050,6 +1051,34 @@ def test_align_iterate_even_crop_rotation(true_angle: float) -> None:
     error_before = np.mean((particles[0] - particle) ** 2)
     error_after = np.mean((stack[0] - particle) ** 2)
     assert error_after < error_before
+
+
+@pytest.mark.parametrize("angle", [45.0, 90.0, 180.0])
+def test_rotate_stack_even_crop_keeps_centre_and_fallback(angle: float) -> None:
+    """A 20x20 crop rotates about construct's integer centre, including fallback."""
+    particle = _asymmetric_particle(20)
+    rotated = _rotate_stack(particle[np.newaxis, :, :], np.array([angle]))
+
+    cy, cx = center_of_mass(rotated[0])
+    assert cy == pytest.approx(10.0, abs=0.01)
+    assert cx == pytest.approx(10.0, abs=0.01)
+
+    frame = np.zeros((64, 64), dtype=np.float64)
+    locs = pd.DataFrame(
+        {
+            "x": [-10.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [angle],
+        },
+        index=[5],
+    )
+    with pytest.warns(RuntimeWarning, match=r"ids: \[5\]"):
+        fallback = construct_particle_stack(frame, rotated, locs)
+
+    cy, cx = center_of_mass(fallback[0])
+    assert cy == pytest.approx(10.0, abs=0.01)
+    assert cx == pytest.approx(10.0, abs=0.01)
 
 
 def test_align_iterate_joint_convergence() -> None:
