@@ -8,12 +8,7 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.ndimage import (
-    center_of_mass,
-    gaussian_filter,
-    rotate,
-    shift as scipy_shift,
-)
+from scipy.ndimage import center_of_mass, gaussian_filter, rotate, shift as scipy_shift
 
 import pnanolocz.align as align_module
 from pnanolocz.align import (
@@ -816,7 +811,9 @@ def _asymmetric_particle(size: int = 25) -> np.ndarray:
     """Return an asymmetric particle whose centroid is its crop centre."""
     centre = size // 2
     yy, xx = np.mgrid[:size, :size]
-    particle = 0.5 * np.exp(-((yy - centre) ** 2 + (xx - centre) ** 2) / (2.0 * 1.2**2))
+    particle = 0.5 * np.exp(
+        -((yy - centre) ** 2 + (xx - centre) ** 2) / (2.0 * 1.2**2)
+    )
     for (dy, dx), weight in (
         ((-4, -1), 1.0),
         ((2, -3), 1.0),
