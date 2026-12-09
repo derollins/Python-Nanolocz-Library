@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -180,7 +182,8 @@ def test_2d_template_is_reused_when_frame_is_out_of_range(xtra: int) -> None:
     template = np.arange(21 * 21, dtype=np.float64).reshape(21, 21)
     locs = _locs([(32.0, 32.0, 5.0, 0.0), (32.0, 32.0, 6.0, 0.0)])
 
-    result = construct_particle_stack(_impulse_frame(), template, locs, xtra=xtra)
+    with pytest.warns(RuntimeWarning, match="could not be cropped"):
+        result = construct_particle_stack(_impulse_frame(), template, locs, xtra=xtra)
 
     assert result.shape == (2, 21, 21)
     np.testing.assert_allclose(
@@ -241,7 +244,8 @@ def test_out_of_range_frame_falls_back() -> None:
     locs = _locs([(30.0, 40.0, 5.0, 0.0), (30.0, 40.0, 6.0, 0.0)])
     locs.index = [7, 3]
 
-    result = construct_particle_stack(_impulse_frame(), particles, locs)
+    with pytest.warns(RuntimeWarning, match=r"ids: \[7, 3\]"):
+        result = construct_particle_stack(_impulse_frame(), particles, locs)
 
     assert result.shape == particles.shape
     np.testing.assert_allclose(result, particles, atol=1e-10, rtol=0)
@@ -261,7 +265,8 @@ def test_position_outside_image_falls_back_to_particle_image(
     template[5, 16] = 0.5
     locs = _locs([(x, y, 0.0, 0.0)])
 
-    result = construct_particle_stack(_impulse_frame(), template, locs, xtra=xtra)
+    with pytest.warns(RuntimeWarning, match="could not be cropped"):
+        result = construct_particle_stack(_impulse_frame(), template, locs, xtra=xtra)
 
     assert result.shape == (1, 21, 21)
     np.testing.assert_allclose(result[0], template, atol=1e-10, rtol=0)
@@ -377,7 +382,8 @@ def test_nonfinite_particle_pixels_are_zeroed() -> None:
     template[0, 1] = -np.inf
     locs = _locs([(32.0, 32.0, 5.0, 0.0)])
 
-    crop = construct_particle_stack(_impulse_frame(), template, locs)[0]
+    with pytest.warns(RuntimeWarning, match="could not be cropped"):
+        crop = construct_particle_stack(_impulse_frame(), template, locs)[0]
 
     assert np.isfinite(crop).all()
     expected = _impulse_frame((21, 21), (10, 10))
@@ -430,7 +436,8 @@ def test_does_not_modify_inputs() -> None:
     template_before = template.copy()
     locs_before = locs.copy(deep=True)
 
-    construct_particle_stack(movie, template, locs)
+    with pytest.warns(RuntimeWarning, match="could not be cropped"):
+        construct_particle_stack(movie, template, locs)
 
     np.testing.assert_array_equal(movie, movie_before)
     np.testing.assert_array_equal(template, template_before)
@@ -529,7 +536,8 @@ def test_fallback_does_not_reapply_stored_transform(quick: bool, shared: bool) -
     )
     locs.index = [7, 3, 11]
     source = particles[0] if shared else particles
-    result = construct_particle_stack(movie, source, locs, quick=quick)
+    with pytest.warns(RuntimeWarning, match=r"2 particle\(s\).*ids: \[7, 3\]"):
+        result = construct_particle_stack(movie, source, locs, quick=quick)
 
     expected = np.zeros((3, 21, 21))
     expected[0] = particles[0]
@@ -609,5 +617,15 @@ def test_large_nonnegative_frame_index_uses_fallback() -> None:
     """A frame outside the native integer range must not wrap on casting."""
     template = _impulse_frame((21, 21), (5, 8))
     locs = _locs([(30.0, 40.0, 1e30, 90.0)])
-    result = construct_particle_stack(_impulse_frame(), template, locs)
+    with pytest.warns(RuntimeWarning, match="could not be cropped"):
+        result = construct_particle_stack(_impulse_frame(), template, locs)
     np.testing.assert_array_equal(result[0], template)
+
+
+def test_no_warning_when_every_particle_is_cropped() -> None:
+    """Normal crops do not warn."""
+    locs = _locs([(32.0, 32.0, 0.0, 0.0), (10.0, 50.0, 0.0, 45.0)])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        construct_particle_stack(np.zeros((64, 64)), np.zeros((21, 21)), locs)

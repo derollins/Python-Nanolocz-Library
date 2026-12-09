@@ -32,6 +32,7 @@ particle and the columns:
 
 from __future__ import annotations
 
+import warnings
 from math import remainder
 from typing import Any
 
@@ -131,8 +132,11 @@ def _construct_particle_stack(
     *,
     quick: bool,
     xtra: int,
-) -> FloatArray:
-    """Crop, rotate and centre every particle, returning a 3D stack."""
+) -> tuple[FloatArray, list[int]]:
+    """Crop, rotate and centre every particle.
+
+    Returns the 3D stack and the row positions that used the fallback image.
+    """
     n_frames = image_stack.shape[0]
     n_particles = int(x.size)
 
@@ -143,8 +147,9 @@ def _construct_particle_stack(
         crop_rows, crop_cols = particle_stack.shape[1], particle_stack.shape[2]
 
     result = np.zeros((n_particles, crop_rows, crop_cols), dtype=np.float64)
+    fallback_rows: list[int] = []
     if n_particles == 0:
-        return result
+        return result, fallback_rows
 
     big_rows = crop_rows + 2 * xtra
     big_cols = crop_cols + 2 * xtra
@@ -193,6 +198,7 @@ def _construct_particle_stack(
             # Fallback images are already in particle coordinates.
             # Do not apply the accumulated rotation or translation again.
             result[idx] = source
+            fallback_rows.append(idx)
             continue
 
         crop = _transform_particle_crop(
@@ -208,7 +214,7 @@ def _construct_particle_stack(
 
         result[idx] = crop
 
-    return np.asarray(result, dtype=np.float64)
+    return np.asarray(result, dtype=np.float64), fallback_rows
 
 
 def construct_particle_stack(
@@ -266,6 +272,11 @@ def construct_particle_stack(
         does not match ``len(locs)``, coordinates or frame numbers are invalid,
         or ``xtra`` is not a non-negative integer.
 
+    Warns
+    -----
+    RuntimeWarning
+        If any particle uses the fallback image, listing their ``locs`` ids.
+
     Notes
     -----
     Each particle is placed at the centre pixel of its crop,
@@ -278,7 +289,18 @@ def construct_particle_stack(
     angles count as zero. Negative frame indices are invalid; non-negative
     out-of-range frames and positions for which the padded crop cannot be
     extracted use the supplied fallback image without further transformation
-    (apart from replacing non-finite pixels with zero).
+    (apart from replacing non-finite pixels with zero), and a single
+    ``RuntimeWarning`` lists the ids of those particles.
+
+    Differences from MATLAB ``ConstructParticleStack.m``:
+
+    - The sub-pixel correction is rotated with the crop before it is applied, so
+      the particle stays centred at any angle. MATLAB applies the unrotated
+      correction after rotating, which leaves the particle slightly off-centre
+      at large angles.
+    - Fallback images are returned unchanged. MATLAB rotates and shifts them by
+      the stored angle and correction, but they are already in particle
+      coordinates, so in ``align_iterate`` that would rotate them twice.
     """
     if not isinstance(locs, pd.DataFrame):
         raise TypeError("locs must be a pandas DataFrame with x, y and frame columns")
@@ -354,7 +376,7 @@ def construct_particle_stack(
     else:
         angle = np.zeros(len(locs), dtype=np.float64)
 
-    return _construct_particle_stack(
+    stack, fallback_rows = _construct_particle_stack(
         image_stack,
         particle_stack,
         template,
@@ -365,6 +387,16 @@ def construct_particle_stack(
         quick=bool(quick),
         xtra=int(xtra),
     )
+    if fallback_rows:
+        ids = locs.index[fallback_rows].tolist()
+        warnings.warn(
+            f"{len(ids)} particle(s) could not be cropped from img (outside the "
+            f"image or frame out of range); their particle image was used "
+            f"instead. ids: {ids}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return stack
 
 
 construct_particle_stack.__version__ = "0.1.0"  # type: ignore[attr-defined]
