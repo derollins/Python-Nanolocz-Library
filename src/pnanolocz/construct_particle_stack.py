@@ -9,12 +9,14 @@ centring correction stored in the table, and returns a particle image stack.
 
 Conventions
 -----------
-- ``image_target`` is a 2D image or frame-first ``(frames, rows, cols)`` stack.
-- ``particle_images`` is a 2D image or particle-first
-  ``(particles, rows, cols)`` stack; its spatial shape is the crop shape.
+- ``img`` is a 2D image or frame-first ``(frames, rows, cols)`` stack.
+- ``particle_images`` is either a 2D template used for every particle, or a
+  particle-first ``(particles, rows, cols)`` stack; its spatial shape is the
+  crop shape.
 - Coordinates and frame numbers are 0-based, matching the detector table.
-- A 2D ``particle_images`` is treated as one particle, but the result is always
-  3D so no particle is dropped.
+- ``angle`` is positive anticlockwise, as MATLAB ``imrotate``.
+- Rotation and sub-pixel correction share the integer crop centre.
+- Fallback images are returned without reapplying stored transforms.
 
 Localisation table
 ------------------
@@ -24,19 +26,22 @@ particle and the columns:
     x      -> 0-based column coordinate
     y      -> 0-based row coordinate
     frame  -> 0-based frame index
-    angle  -> particle rotation in degrees (optional; 0 when absent)
+    angle  -> rotation in degrees applied to the crop, positive = anticlockwise
+              (as MATLAB ``imrotate``); optional, 0 when absent
 """
 
 from __future__ import annotations
 
+import warnings
+from math import remainder
 from typing import Any
 
 import numpy as np
 import pandas as pd  # type: ignore  # stubs optional; suppress import-untyped
-from scipy.ndimage import rotate, shift
+from scipy.ndimage import affine_transform, shift
+from scipy.special import cosdg, sindg
 
 FloatArray = np.ndarray[Any, np.dtype[np.float64]]
-IntArray = np.ndarray[Any, np.dtype[np.intp]]
 Array = np.ndarray[Any, Any]
 
 
@@ -59,29 +64,6 @@ def _matlab_round(value: float | Array) -> Array:
     return np.asarray(np.sign(arr) * np.floor(np.abs(arr) + 0.5), dtype=np.float64)
 
 
-def _center_pad_or_crop(image: Array, target_shape: tuple[int, int]) -> FloatArray:
-    """Center-pad or center-crop a 2D image to ``target_shape``."""
-    src = np.asarray(image, dtype=np.float64)
-    target_rows, target_cols = int(target_shape[0]), int(target_shape[1])
-
-    out = np.zeros((target_rows, target_cols), dtype=np.float64)
-
-    src_rows, src_cols = src.shape
-    copy_rows = min(src_rows, target_rows)
-    copy_cols = min(src_cols, target_cols)
-
-    src_r0 = max(0, (src_rows - copy_rows) // 2)
-    src_c0 = max(0, (src_cols - copy_cols) // 2)
-    dst_r0 = max(0, (target_rows - copy_rows) // 2)
-    dst_c0 = max(0, (target_cols - copy_cols) // 2)
-
-    out[dst_r0 : dst_r0 + copy_rows, dst_c0 : dst_c0 + copy_cols] = src[
-        src_r0 : src_r0 + copy_rows,
-        src_c0 : src_c0 + copy_cols,
-    ]
-    return np.asarray(out, dtype=np.float64)
-
-
 def _transform_particle_crop(
     crop: Array,
     angle_degrees: float,
@@ -90,30 +72,47 @@ def _transform_particle_crop(
     *,
     quick: bool,
 ) -> FloatArray:
-    """Rotate and sub-pixel-shift a particle crop in place.
+    """Rotate about the integer crop centre and correct fractional localisation.
 
-    The precise branch rotates by ``-angle``, matching MATLAB's rigid
-    transform; the quick branch rotates by ``+angle`` with nearest-neighbour
-    interpolation.
+    Positive angles rotate anticlockwise on screen. The input shifts are
+    expressed in the original image's (row, col) coordinates. Rotate the
+    correction vector into the crop coordinate system before translating.
+    Both branches use cubic rotation; quick uses linear translation.
     """
     arr = np.asarray(crop, dtype=np.float64)
-
     if not np.isfinite(arr).all():
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
-    rotated = rotate(
+    # Work in (row, col) coordinates, not Cartesian (x, y).
+    # Degree-based trigonometry gives exact values at right angles.
+    theta = remainder(angle_degrees, 360.0)
+    c = float(cosdg(theta))
+    s = float(sindg(theta))
+    rotation = np.array([[c, -s], [s, c]], dtype=np.float64)
+
+    # scipy.ndimage.affine_transform maps output coordinates to input
+    # coordinates, so it needs the inverse of the forward rotation.
+    # Use the documented integer centre, including for even-sized crops.
+    pivot = np.asarray(arr.shape, dtype=np.float64) // 2
+    inverse = rotation.T
+    offset = pivot - inverse @ pivot
+
+    rotated = affine_transform(
         arr,
-        angle=float(angle_degrees) if quick else -float(angle_degrees),
-        reshape=False,
+        matrix=inverse,
+        offset=offset,
+        output_shape=arr.shape,
         order=3,
         mode="constant",
         cval=0.0,
         prefilter=True,
     )
 
+    # A correction measured in the original frame must rotate with the crop.
+    correction = rotation @ np.array([shift_y, shift_x], dtype=np.float64)
     shifted = shift(
         rotated,
-        shift=(float(shift_y), float(shift_x)),
+        shift=(float(correction[0]), float(correction[1])),
         order=1 if quick else 3,
         mode="constant",
         cval=0.0,
@@ -124,19 +123,33 @@ def _transform_particle_crop(
 
 def _construct_particle_stack(
     image_stack: FloatArray,
-    particle_stack: FloatArray,
+    particle_stack: FloatArray | None,
+    template: FloatArray | None,
     x: FloatArray,
     y: FloatArray,
-    frame: IntArray,
+    frame: FloatArray,
     angle: FloatArray,
     *,
     quick: bool,
     xtra: int,
-) -> FloatArray:
-    """Crop, rotate and centre every particle, returning a 3D stack."""
+) -> tuple[FloatArray, list[int]]:
+    """Crop, rotate and centre every particle.
+
+    Returns the 3D stack and the row positions that used the fallback image.
+    """
     n_frames = image_stack.shape[0]
-    n_particles = particle_stack.shape[0]
-    crop_rows, crop_cols = particle_stack.shape[1], particle_stack.shape[2]
+    n_particles = int(x.size)
+
+    if template is not None:
+        crop_rows, crop_cols = template.shape
+    else:
+        assert particle_stack is not None
+        crop_rows, crop_cols = particle_stack.shape[1], particle_stack.shape[2]
+
+    result = np.zeros((n_particles, crop_rows, crop_cols), dtype=np.float64)
+    fallback_rows: list[int] = []
+    if n_particles == 0:
+        return result, fallback_rows
 
     big_rows = crop_rows + 2 * xtra
     big_cols = crop_cols + 2 * xtra
@@ -152,23 +165,41 @@ def _construct_particle_stack(
         constant_values=0.0,
     )
 
-    result = np.zeros((n_particles, crop_rows, crop_cols), dtype=np.float64)
-
     for idx in range(n_particles):
         frame_idx = int(frame[idx])
         center_int_y = int(_matlab_round(y[idx]))
         center_int_x = int(_matlab_round(x[idx]))
 
+        start_y: int | None = None
+        start_x: int | None = None
         if 0 <= frame_idx < n_frames:
             start_y = center_int_y - center_y + pad_y
             start_x = center_int_x - center_x + pad_x
+
+        if (
+            start_y is not None
+            and start_x is not None
+            and 0 <= start_y
+            and 0 <= start_x
+            and start_y + big_rows <= padded.shape[1]
+            and start_x + big_cols <= padded.shape[2]
+        ):
             crop = padded[
                 frame_idx,
                 start_y : start_y + big_rows,
                 start_x : start_x + big_cols,
             ]
         else:
-            crop = _center_pad_or_crop(particle_stack[idx], (big_rows, big_cols))
+            if template is not None:
+                source = template
+            else:
+                assert particle_stack is not None
+                source = particle_stack[idx]
+            # Fallback images are already in particle coordinates.
+            # Do not apply the accumulated rotation or translation again.
+            result[idx] = source
+            fallback_rows.append(idx)
+            continue
 
         crop = _transform_particle_crop(
             crop,
@@ -183,11 +214,11 @@ def _construct_particle_stack(
 
         result[idx] = crop
 
-    return np.asarray(result, dtype=np.float64)
+    return np.asarray(result, dtype=np.float64), fallback_rows
 
 
 def construct_particle_stack(
-    image_target: Array,
+    img: Array,
     particle_images: Array,
     locs: pd.DataFrame,
     *,
@@ -199,44 +230,77 @@ def construct_particle_stack(
 
     Parameters
     ----------
-    image_target : ndarray
+    img : ndarray
         Full AFM image or frame-first stack ``(frames, rows, cols)``.
     particle_images : ndarray
-        2D image or particle-first stack ``(particles, rows, cols)``.  Its
-        spatial shape sets the crop size, and it is the fallback when a
-        localisation points outside the movie.
+        Either a 2D template, which sets the crop size and is reused for every
+        particle (the usual first call after detection), or one image per
+        particle ``(particles, rows, cols)``, which must match ``len(locs)``.
+        If a non-negative frame is out of range or a crop cannot be extracted
+        from the padded image, the supplied template or corresponding particle
+        image is returned without another rotation or translation.
     locs : pandas.DataFrame
-        Detector-style table with columns ``x``, ``y``, ``frame`` and
-        optionally ``angle`` (degrees).  Coordinates and frame numbers are
-        0-based.
+        Detector table with columns ``x``, ``y``, ``frame`` and optionally
+        ``angle``.  Coordinates and frame numbers are 0-based.  ``angle`` is
+        the rotation in degrees applied to each crop, positive = anticlockwise
+        (as MATLAB ``imrotate``); it is the detector's ``angle`` column, which
+        ``align_iterate`` updates.  Other columns are ignored.
     quick : bool, default False
-        Use the MATLAB quick transform branch (nearest neighbour, positive
-        rotation angle).
+        Faster transform: linear instead of cubic interpolation for the
+        sub-pixel shift (MATLAB's quick branch).  MATLAB uses it for the first
+        stack after detection; ``align_iterate`` uses the default.
     xtra : int, default 20
-        Extra border used while rotating, trimmed from the final crop.
+        Non-negative integer border in pixels added around each crop before
+        rotating, to reduce zero-filled corners. It is trimmed from the result.
 
     Returns
     -------
     ndarray
-        Particle image stack ``(particles, rows, cols)``.  A 2D
-        ``particle_images`` is treated as one particle, but the result is
-        always 3D so no particle is dropped.
+        One crop per row of ``locs``, with shape ``(len(locs), rows, cols)``.
+        ``result[i]`` is the crop for ``locs.iloc[i]``; its detection id is
+        ``locs.index[i]``.  The stack does not store ids, so keep ``locs`` with
+        it and don't reorder one without the other.
 
     Raises
     ------
     TypeError
-        If ``locs`` is not a :class:`pandas.DataFrame`.
+        If ``locs`` is not a :class:`pandas.DataFrame` or ``quick`` is not a
+        boolean.
     ValueError
-        If required columns are missing, the number of rows does not match
-        ``particle_images``, coordinates or frame numbers are invalid, or
-        ``xtra`` is negative.
+        If required columns are missing or used column names are duplicated,
+        image ranks or spatial dimensions are invalid, a per-particle stack
+        does not match ``len(locs)``, coordinates or frame numbers are invalid,
+        or ``xtra`` is not a non-negative integer.
+
+    Warns
+    -----
+    RuntimeWarning
+        If any particle uses the fallback image, listing their ``locs`` ids.
 
     Notes
     -----
-    A particle at ``(x, y)`` is placed at the centre pixel of the crop; for a
-    21x21 crop that is index ``(10, 10)``.  Fractional coordinates are applied
-    as a sub-pixel shift, and ``angle`` is the rotation already stored for the
-    particle.
+    Each particle is placed at the centre pixel of its crop,
+    ``(rows // 2, cols // 2)``: ``(10, 10)`` for both a 21x21 and a 20x20
+    crop. Rotation uses this same integer centre. Fractional coordinates
+    are corrected in the rotated crop's coordinate system.
+
+    Areas outside the source image are zero padded. NaN and infinite source
+    pixels are replaced with zero before interpolation. Missing or non-finite
+    angles count as zero. Negative frame indices are invalid; non-negative
+    out-of-range frames and positions for which the padded crop cannot be
+    extracted use the supplied fallback image without further transformation
+    (apart from replacing non-finite pixels with zero), and a single
+    ``RuntimeWarning`` lists the ids of those particles.
+
+    Differences from MATLAB ``ConstructParticleStack.m``:
+
+    - The sub-pixel correction is rotated with the crop before it is applied, so
+      the particle stays centred at any angle. MATLAB applies the unrotated
+      correction after rotating, which leaves the particle slightly off-centre
+      at large angles.
+    - Fallback images are returned unchanged. MATLAB rotates and shifts them by
+      the stored angle and correction, but they are already in particle
+      coordinates, so in ``align_iterate`` that would rotate them twice.
     """
     if not isinstance(locs, pd.DataFrame):
         raise TypeError("locs must be a pandas DataFrame with x, y and frame columns")
@@ -247,13 +311,45 @@ def construct_particle_stack(
             "locs is missing required columns: " + ", ".join(sorted(missing))
         )
 
-    image_stack = _as_stack(image_target, name="image_target")
-    particle_stack = _as_stack(particle_images, name="particle_images")
+    used_columns = locs.columns[locs.columns.isin(["x", "y", "frame", "angle"])]
+    if not used_columns.is_unique:
+        raise ValueError("locs x, y, frame and angle columns must be unique")
 
-    if int(xtra) < 0:
+    if not isinstance(quick, (bool, np.bool_)):
+        raise TypeError("quick must be a boolean")
+    if isinstance(xtra, (bool, np.bool_)) or not isinstance(xtra, (int, np.integer)):
+        raise ValueError("xtra must be a non-negative integer")
+    if xtra < 0:
         raise ValueError("xtra must be non-negative")
 
-    if len(locs) != particle_stack.shape[0]:
+    image_stack = _as_stack(img, name="img")
+    if any(size == 0 for size in image_stack.shape[-2:]):
+        raise ValueError("img spatial dimensions must be positive")
+
+    template: FloatArray | None
+    particle_stack: FloatArray | None
+    particle_array = np.asarray(particle_images, dtype=np.float64)
+    if particle_array.ndim == 2:
+        template = np.asarray(
+            np.nan_to_num(particle_array, nan=0.0, posinf=0.0, neginf=0.0),
+            dtype=np.float64,
+        )
+        particle_stack = None
+    elif particle_array.ndim == 3:
+        particle_stack = np.asarray(
+            np.nan_to_num(particle_array, nan=0.0, posinf=0.0, neginf=0.0),
+            dtype=np.float64,
+        )
+        template = None
+    else:
+        raise ValueError(
+            f"particle_images must be 2D or 3D, got shape {particle_array.shape}"
+        )
+
+    if any(size == 0 for size in particle_array.shape[-2:]):
+        raise ValueError("particle_images spatial dimensions must be positive")
+
+    if particle_stack is not None and len(locs) != particle_stack.shape[0]:
         raise ValueError("locs rows must match the number of particle images")
 
     x = locs["x"].to_numpy(dtype=np.float64)
@@ -265,8 +361,7 @@ def construct_particle_stack(
     if not np.isfinite(frame_values).all():
         raise ValueError("locs frame index must be finite")
 
-    rounded = _matlab_round(frame_values)
-    if not np.array_equal(frame_values, rounded):
+    if not np.array_equal(frame_values, np.trunc(frame_values)):
         raise ValueError("locs frame index must be an integer")
     if np.any(frame_values < 0):
         raise ValueError("locs frame index must be non-negative")
@@ -281,16 +376,27 @@ def construct_particle_stack(
     else:
         angle = np.zeros(len(locs), dtype=np.float64)
 
-    return _construct_particle_stack(
+    stack, fallback_rows = _construct_particle_stack(
         image_stack,
         particle_stack,
+        template,
         x,
         y,
-        rounded.astype(np.intp),
+        frame_values,
         angle,
         quick=bool(quick),
         xtra=int(xtra),
     )
+    if fallback_rows:
+        ids = locs.index[fallback_rows].tolist()
+        warnings.warn(
+            f"{len(ids)} particle(s) could not be cropped from img (outside the "
+            f"image or frame out of range); their particle image was used "
+            f"instead. ids: {ids}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return stack
 
 
 construct_particle_stack.__version__ = "0.1.0"  # type: ignore[attr-defined]

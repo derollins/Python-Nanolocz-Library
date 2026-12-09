@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `construct_particle_stack` module: builds particle-centred crops from an AFM image or
   movie and a detector-style localisation table. Coordinates and frame numbers are
   0-based, and the table uses named `x`, `y`, `frame` and optional `angle` columns.
+  A particle that can't be cropped (outside the image, or frame out of range) gets its
+  fallback image, and a `RuntimeWarning` lists the ids of those particles.
 
 ### Changed
 
