@@ -1230,8 +1230,8 @@ def align_iterate(
     translation_method : {'ncc', 'fft'}, default 'ncc'
         Correlation method passed to the translation stage.
     max_translation : float, default 5.0
-        Largest shift in pixels searched for each particle per translation pass
-        (MATLAB Maxdrift).
+        Local-search drift limit passed to the NCC translation stage.
+        This parameter is not used by the ``'fft'`` method.
     rotation_iterations : int, default 2
         Number of rotation passes.
     rotation_method : {'rotate', 'polar'}, default 'rotate'
@@ -1359,9 +1359,17 @@ def align_iterate(
                 sub_pix=True,
                 method=trans_key,
             )
+            # The displacement is measured in the rotated crop frame.  Rotate
+            # it back into the original image frame before updating x/y.
+            theta = np.deg2rad(angle_current)
+            cos_theta = np.cos(theta)
+            sin_theta = np.sin(theta)
+            dx_image = cos_theta * translation.dx - sin_theta * translation.dy
+            dy_image = sin_theta * translation.dx + cos_theta * translation.dy
+
             stack = _translate_stack(stack, translation.dx, translation.dy)
-            x_current = x_current + translation.dx
-            y_current = y_current + translation.dy
+            x_current = x_current + dx_image
+            y_current = y_current + dy_image
 
         if rotation_done < rotation_count:
             rotation_done += 1
