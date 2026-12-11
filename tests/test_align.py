@@ -8,8 +8,9 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.ndimage import gaussian_filter, rotate, shift as scipy_shift
+from scipy.ndimage import center_of_mass, gaussian_filter, rotate, shift as scipy_shift
 
+import pnanolocz.align as align_module
 from pnanolocz.align import (
     ROTATION_COLUMNS,
     TRANSLATION_COLUMNS,
@@ -25,16 +26,20 @@ from pnanolocz.align import (
     _parabolic_offset,
     _peak_abs,
     _peak_max,
+    _rotate_stack,
+    _threshold_pair,
     _validate_angle_range,
     _validate_filt_cr,
     _validate_pixel_shift,
     _validate_ref_origin,
     _zoom_peak_offset,
+    align_iterate,
     align_movie,
     align_rot,
     align_trans,
     im_to_polar,
 )
+from pnanolocz.construct_particle_stack import construct_particle_stack
 
 # --- helpers and fixtures ------------------------------------------------
 
@@ -774,3 +779,764 @@ def test_align_movie_returns_translation_record(blob: np.ndarray) -> None:
     assert isinstance(record, Translation)
     assert list(record.as_dict()) == ["frame", "dx", "dy"]
     assert len(record) == 2
+
+
+# --- iterative alignment -------------------------------------------------
+
+
+def _iterate_frame(shape: tuple[int, int] = (64, 64)) -> np.ndarray:
+    """Return a full frame with an asymmetric particle at (32, 32)."""
+    img = np.zeros(shape, dtype=np.float64)
+    img[22:44, 26:33] = 1.0
+    img[38:44, 26:54] = 0.8
+    img[12:18, 44:50] = 0.6
+    return gaussian_filter(img, sigma=1.0)
+
+
+def _centred_particle() -> np.ndarray:
+    """Return the 21x21 crop of the asymmetric particle, centred."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame({"x": [32.0], "y": [32.0], "frame": [0.0]})
+    return construct_particle_stack(frame, np.zeros((1, 21, 21)), locs, xtra=0)[0]
+
+
+def _frame_and_locs() -> tuple[np.ndarray, pd.DataFrame]:
+    """Return a full frame and a one-particle table pointing at it."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame({"x": [32.0], "y": [32.0], "frame": [0], "angle": [0.0]})
+    return frame, locs
+
+
+def _asymmetric_particle(size: int = 25) -> np.ndarray:
+    """Return an asymmetric particle whose centroid is its crop centre."""
+    centre = size // 2
+    yy, xx = np.mgrid[:size, :size]
+    particle = 0.5 * np.exp(
+        -((yy - centre) ** 2 + (xx - centre) ** 2) / (2.0 * 1.2**2)
+    )
+    for (dy, dx), weight in (
+        ((-4, -1), 1.0),
+        ((2, -3), 1.0),
+        ((2, 4), 1.0),
+    ):
+        particle += weight * np.exp(
+            -((yy - (centre + dy)) ** 2 + (xx - (centre + dx)) ** 2) / (2.0 * 1.0**2)
+        )
+    return np.asarray(particle, dtype=np.float64)
+
+
+def _place_particle(
+    particle: np.ndarray,
+    x: float,
+    y: float,
+    *,
+    angle: float = 0.0,
+    shape: tuple[int, int] = (64, 64),
+) -> np.ndarray:
+    """Place a rotated particle crop at ``(x, y)`` in a blank frame."""
+    rotated = rotate(
+        particle,
+        angle=angle,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+    centre = particle.shape[0] // 2
+    top = int(round(y)) - centre
+    left = int(round(x)) - centre
+    frame = np.zeros(shape, dtype=np.float64)
+    frame[top : top + particle.shape[0], left : left + particle.shape[1]] = rotated
+    return frame
+
+
+def test_align_iterate_zero_iterations_returns_inputs() -> None:
+    """No passes returns the particle stack, table and reference unchanged."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    stack, table, ref = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    assert stack.shape == particles.shape
+    assert np.allclose(stack, particles)
+    assert np.allclose(ref, reference)
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
+    assert table.index.tolist() == [0]
+    assert table.loc[0, "frame"] == 0
+    assert table.loc[0, "x"] == pytest.approx(32.0)
+    assert table.loc[0, "y"] == pytest.approx(32.0)
+
+
+def test_align_iterate_translation_pass_leaves_centred_particle_alone() -> None:
+    """A centred, unrotated particle needs no translation."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+    )
+
+    assert stack.shape == particles.shape
+    assert table.loc[0, "x"] == pytest.approx(32.0, abs=0.5)
+    assert table.loc[0, "y"] == pytest.approx(32.0, abs=0.5)
+
+
+def test_align_iterate_rotation_pass_leaves_aligned_particle_alone() -> None:
+    """An already aligned particle needs no rotation."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=1,
+        max_rotation=20.0,
+    )
+
+    assert stack.shape == particles.shape
+    assert table.loc[0, "angle"] == pytest.approx(0.0, abs=1.0)
+
+
+@pytest.mark.parametrize("angle", [0.0, 45.0, 90.0, -90.0])
+def test_align_iterate_recovers_known_translation(angle: float) -> None:
+    """A known image offset is recovered even when the crop is rotated."""
+    yy, xx = np.mgrid[:64, :64]
+    frame = np.exp(-((yy - 30.7) ** 2 + (xx - 35.3) ** 2) / (2.0 * 1.5**2))
+
+    cy, cx = np.mgrid[:21, :21]
+    reference = np.exp(-((cy - 10.0) ** 2 + (cx - 10.0) ** 2) / (2.0 * 1.5**2))
+
+    locs = pd.DataFrame(
+        {
+            "x": [32.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [angle],
+        },
+        index=[14],
+    )
+    particles = construct_particle_stack(frame, reference, locs)
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+        max_translation=10.0,
+        update_reference=False,
+    )
+
+    assert table.loc[14, "x"] == pytest.approx(35.3, abs=0.05)
+    assert table.loc[14, "y"] == pytest.approx(30.7, abs=0.05)
+    assert table.loc[14, "angle"] == angle
+    pd.testing.assert_index_equal(table.index, locs.index)
+
+    error_before = np.mean((particles[0] - reference) ** 2)
+    error_after = np.mean((stack[0] - reference) ** 2)
+    assert error_after < error_before
+
+
+@pytest.mark.parametrize("true_angle", [20.0, -15.0])
+def test_align_iterate_recovers_known_rotation(true_angle: float) -> None:
+    """A known particle rotation is recovered and reduces the image error."""
+    particle = _asymmetric_particle()
+    frame = _place_particle(particle, 32.0, 32.0, angle=true_angle)
+    locs = pd.DataFrame(
+        {
+            "x": [32.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [0.0],
+        },
+        index=[7],
+    )
+    particles = construct_particle_stack(frame, particle, locs)
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        particle,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=1,
+        max_rotation=45.0,
+        update_reference=False,
+    )
+
+    assert table.loc[7, "angle"] == pytest.approx(-true_angle, abs=0.1)
+    pd.testing.assert_index_equal(table.index, locs.index)
+
+    error_before = np.mean((particles[0] - particle) ** 2)
+    error_after = np.mean((stack[0] - particle) ** 2)
+    assert error_after < error_before
+
+
+@pytest.mark.parametrize("true_angle", [15.0, -20.0])
+def test_align_iterate_even_crop_rotation(true_angle: float) -> None:
+    """An even-sized crop still recovers a known rotation."""
+    particle = _asymmetric_particle(20)
+    rotated = rotate(
+        particle,
+        angle=true_angle,
+        reshape=False,
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    centre = particle.shape[0] // 2
+    cy, cx = center_of_mass(rotated)
+    rotated = scipy_shift(
+        rotated,
+        shift=(centre - cy, centre - cx),
+        order=3,
+        mode="constant",
+        cval=0.0,
+    )
+
+    frame = np.zeros((64, 64), dtype=np.float64)
+    frame[
+        32 - centre : 32 - centre + particle.shape[0],
+        32 - centre : 32 - centre + particle.shape[1],
+    ] = rotated
+
+    locs = pd.DataFrame(
+        {
+            "x": [32.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [0.0],
+        },
+        index=[5],
+    )
+    particles = construct_particle_stack(frame, particle, locs)
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        particle,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=1,
+        max_rotation=45.0,
+        update_reference=False,
+    )
+
+    assert table.loc[5, "angle"] == pytest.approx(-true_angle, abs=0.8)
+    pd.testing.assert_index_equal(table.index, locs.index)
+
+    error_before = np.mean((particles[0] - particle) ** 2)
+    error_after = np.mean((stack[0] - particle) ** 2)
+    assert error_after < error_before
+
+
+@pytest.mark.parametrize("angle", [45.0, 90.0, 180.0])
+def test_rotate_stack_even_crop_keeps_centre_and_fallback(angle: float) -> None:
+    """A 20x20 crop rotates about construct's integer centre, including fallback."""
+    particle = _asymmetric_particle(20)
+    rotated = _rotate_stack(particle[np.newaxis, :, :], np.array([angle]))
+
+    cy, cx = center_of_mass(rotated[0])
+    assert cy == pytest.approx(10.0, abs=0.01)
+    assert cx == pytest.approx(10.0, abs=0.01)
+
+    frame = np.zeros((64, 64), dtype=np.float64)
+    locs = pd.DataFrame(
+        {
+            "x": [-10.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [angle],
+        },
+        index=[5],
+    )
+    with pytest.warns(RuntimeWarning, match=r"ids: \[5\]"):
+        fallback = construct_particle_stack(frame, rotated, locs)
+
+    cy, cx = center_of_mass(fallback[0])
+    assert cy == pytest.approx(10.0, abs=0.01)
+    assert cx == pytest.approx(10.0, abs=0.01)
+
+
+def test_align_iterate_joint_convergence() -> None:
+    """A shifted and rotated particle converges in x, y, angle and image error."""
+    true_angle = 15.0
+    particle = _asymmetric_particle()
+    frame = _place_particle(particle, 34.0, 31.0, angle=true_angle)
+
+    locs = pd.DataFrame(
+        {
+            "x": [32.4],
+            "y": [31.7],
+            "frame": [0],
+            "angle": [0.0],
+        },
+        index=[21],
+    )
+    particles = construct_particle_stack(frame, particle, locs)
+
+    stack, table, _ = align_iterate(
+        frame,
+        particles,
+        particle,
+        locs,
+        translation_iterations=2,
+        rotation_iterations=2,
+        max_translation=10.0,
+        max_rotation=45.0,
+        update_reference=False,
+    )
+
+    assert table.loc[21, "x"] == pytest.approx(34.0, abs=0.05)
+    assert table.loc[21, "y"] == pytest.approx(31.0, abs=0.05)
+    assert table.loc[21, "angle"] == pytest.approx(-true_angle, abs=0.05)
+    pd.testing.assert_index_equal(table.index, locs.index)
+
+    error_before = np.mean((particles[0] - particle) ** 2)
+    error_after = np.mean((stack[0] - particle) ** 2)
+    assert error_after < error_before
+    assert error_after < 1e-4
+
+
+def test_align_iterate_table_uses_particle_index() -> None:
+    """The table index is the particle id and columns are named."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame(
+        {
+            "x": [32.0, 32.0],
+            "y": [32.0, 32.0],
+            "frame": [0, 0],
+            "angle": [0.0, 0.0],
+        }
+    )
+    particles = np.stack([_centred_particle(), _centred_particle()])
+    reference = _centred_particle()
+
+    _, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    assert table.index.tolist() == [0, 1]
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
+    assert table["frame"].tolist() == [0, 0]
+
+
+def test_align_iterate_missing_angle_defaults_to_zero() -> None:
+    """An absent angle column is treated as zero rotation."""
+    frame, locs = _frame_and_locs()
+    locs = locs.drop(columns=["angle"])
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    _, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    assert table.loc[0, "angle"] == 0.0
+
+
+def test_align_iterate_empty_particles() -> None:
+    """No particles returns an empty stack and table."""
+    frame, _ = _frame_and_locs()
+    locs = pd.DataFrame({"x": [], "y": [], "frame": [], "angle": []})
+    particles = np.zeros((0, 21, 21))
+    reference = _centred_particle()
+
+    stack, table, ref = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=1,
+    )
+
+    assert stack.shape == (0, 21, 21)
+    assert table.empty
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
+    assert table["frame"].dtype == np.dtype(np.intp)
+    assert table["x"].dtype == np.dtype(np.float64)
+    assert table["angle"].dtype == np.dtype(np.float64)
+    assert len(table.index) == 0
+    assert np.allclose(ref, reference)
+
+
+def test_align_iterate_rejects_non_dataframe() -> None:
+    """The localisation table must be a DataFrame."""
+    frame, _ = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(TypeError, match="pandas DataFrame"):
+        align_iterate(frame, particles, reference, np.zeros((1, 8)))
+
+
+def test_align_iterate_rejects_missing_columns() -> None:
+    """Required columns are validated."""
+    frame, _ = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+    locs = pd.DataFrame({"x": [32.0], "frame": [0]})
+
+    with pytest.raises(ValueError, match="missing required columns"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_rejects_bad_iterations() -> None:
+    """Iteration counts must be non-negative integers."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="must be an integer"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            translation_iterations=1.5,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="must be non-negative"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            rotation_iterations=-1,
+        )
+
+
+def test_align_iterate_rejects_mismatched_reference() -> None:
+    """The reference must match the particle crop shape."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = np.zeros((20, 20))
+
+    with pytest.raises(ValueError, match="same shape"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_rejects_locs_length_mismatch() -> None:
+    """The number of rows must match the particle images."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle(), _centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="rows must match"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_rejects_wide_polar_range() -> None:
+    """Polar rotation is limited to 180 degrees."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="up to 180"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            translation_iterations=0,
+            rotation_iterations=1,
+            rotation_method="polar",
+            max_rotation=200.0,
+        )
+
+
+def test_align_iterate_threshold_only_masks_estimation_copies() -> None:
+    """A positive threshold masks the estimation copies, not the result."""
+    frame, locs = _frame_and_locs()
+    locs_before = locs.copy(deep=True)
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+    particles_before = particles.copy()
+    reference_before = reference.copy()
+
+    stack, _, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+        threshold=0.5,
+    )
+
+    # The caller's inputs are never modified in place.
+    pd.testing.assert_frame_equal(locs, locs_before)
+    np.testing.assert_array_equal(particles, particles_before)
+    np.testing.assert_array_equal(reference, reference_before)
+    # The final stack is rebuilt from the unthresholded full image, so nonzero
+    # values at or below the threshold survive instead of being clipped away.
+    assert np.any((stack > 0.0) & (stack <= 0.5))
+    assert stack.max() > 0.5
+
+
+def test_align_iterate_estimates_on_thresholded_arrays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The transform stage receives the thresholded copies, not the inputs."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+    expected_stack, expected_ref = _threshold_pair(particles, reference, 0.5)
+    captured: dict[str, np.ndarray] = {}
+
+    real = align_module._align_translation
+
+    def spy(stack: np.ndarray, ref: np.ndarray, **kwargs: object) -> Translation:
+        captured["stack"] = np.array(stack, copy=True)
+        captured["ref"] = np.array(ref, copy=True)
+        return real(stack, ref, **kwargs)
+
+    monkeypatch.setattr(align_module, "_align_translation", spy)
+    align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=1,
+        rotation_iterations=0,
+        threshold=0.5,
+    )
+
+    np.testing.assert_array_equal(captured["stack"], expected_stack)
+    np.testing.assert_array_equal(captured["ref"], expected_ref)
+    # If the thresholding call were dropped, the spy would see the raw stack.
+    assert not np.array_equal(captured["stack"], particles)
+
+
+def test_align_iterate_preserves_detector_index() -> None:
+    """The alignment table keeps the detector's stable particle ids."""
+    frame, _ = _frame_and_locs()
+    locs = pd.DataFrame(
+        {
+            "x": [32.0, 32.0, 32.0],
+            "y": [32.0, 32.0, 32.0],
+            "frame": [0, 0, 0],
+            "angle": [0.0, 0.0, 0.0],
+        },
+        index=[3, 7, 12],
+    )
+    particles = np.stack([_centred_particle()] * len(locs))
+    reference = _centred_particle()
+
+    _, table, _ = align_iterate(
+        frame,
+        particles,
+        reference,
+        locs,
+        translation_iterations=0,
+        rotation_iterations=0,
+    )
+
+    pd.testing.assert_index_equal(table.index, locs.index)
+    assert list(table.columns) == ["x", "y", "frame", "angle"]
+    assert table["frame"].dtype == np.dtype(np.intp)
+    assert table["x"].dtype == np.dtype(np.float64)
+    assert table["angle"].dtype == np.dtype(np.float64)
+
+
+def test_align_iterate_fallback_warning_reports_detector_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A particle pushed outside the image warns with its detector id, not a row."""
+    frame = _iterate_frame()
+    locs = pd.DataFrame(
+        {
+            "x": [32.0],
+            "y": [32.0],
+            "frame": [0],
+            "angle": [0.0],
+        },
+        index=[14],
+    )
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    # Force a deterministic out-of-bounds update instead of relying on a
+    # fragile correlation estimate at the image edge.
+    def push_out(stack: np.ndarray, ref: np.ndarray, **kwargs: object) -> Translation:
+        return Translation(
+            frame=np.array([0], dtype=np.intp),
+            dx=np.array([-40.0]),
+            dy=np.array([0.0]),
+        )
+
+    monkeypatch.setattr(align_module, "_align_translation", push_out)
+
+    with pytest.warns(RuntimeWarning, match=r"ids: \[14\]"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            translation_iterations=1,
+            rotation_iterations=0,
+        )
+
+
+@pytest.mark.parametrize("threshold", [0.0, -1.0])
+def test_threshold_pair_nonpositive_threshold_returns_inputs(
+    threshold: float,
+) -> None:
+    """A non-positive threshold disables masking and returns the inputs."""
+    stack = np.array([[[-1.0, 0.0, 1.0]]], dtype=np.float64)
+    ref = np.array([[0.5, 2.0]], dtype=np.float64)
+
+    masked_stack, masked_ref = _threshold_pair(stack, ref, threshold)
+
+    assert masked_stack is stack
+    assert masked_ref is ref
+
+
+def test_threshold_pair_masks_values_at_or_below_threshold() -> None:
+    """Values at or below the threshold are zeroed; larger ones are kept."""
+    stack = np.array([[[0.0, 0.5, 1.0], [2.0, -1.0, 0.25]]], dtype=np.float64)
+    ref = np.array([[0.0, 1.0], [0.5, 2.0]], dtype=np.float64)
+    stack_before = stack.copy()
+    ref_before = ref.copy()
+
+    masked_stack, masked_ref = _threshold_pair(stack, ref, 0.5)
+
+    np.testing.assert_array_equal(
+        masked_stack,
+        np.array([[[0.0, 0.0, 1.0], [2.0, 0.0, 0.0]]]),
+    )
+    np.testing.assert_array_equal(masked_ref, np.array([[0.0, 1.0], [0.0, 2.0]]))
+    np.testing.assert_array_equal(stack, stack_before)
+    np.testing.assert_array_equal(ref, ref_before)
+
+
+@pytest.mark.parametrize("value", [-1.0, np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_bad_max_translation(value: float) -> None:
+    """``max_translation`` must be finite and non-negative."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(
+        ValueError, match="max_translation must be finite and non-negative"
+    ):
+        align_iterate(frame, particles, reference, locs, max_translation=value)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_bad_max_rotation(value: float) -> None:
+    """``max_rotation`` must be finite and positive when rotation runs."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="max_rotation must be finite and positive"):
+        align_iterate(
+            frame,
+            particles,
+            reference,
+            locs,
+            rotation_iterations=1,
+            max_rotation=value,
+        )
+
+
+@pytest.mark.parametrize("value", [-1.0, np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_bad_threshold(value: float) -> None:
+    """``threshold`` must be finite and non-negative."""
+    frame, locs = _frame_and_locs()
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="threshold must be finite and non-negative"):
+        align_iterate(frame, particles, reference, locs, threshold=value)
+
+
+@pytest.mark.parametrize("column", ["x", "y"])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_nonfinite_locs_coordinates(
+    column: str, value: float
+) -> None:
+    """``locs`` x and y coordinates must be finite."""
+    frame, locs = _frame_and_locs()
+    locs.loc[0, column] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs x and y must be finite"):
+        align_iterate(frame, particles, reference, locs)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_align_iterate_rejects_nonfinite_frame(value: float) -> None:
+    """``locs`` frame indices must be finite."""
+    frame, locs = _frame_and_locs()
+    locs["frame"] = locs["frame"].astype(np.float64)
+    locs.loc[0, "frame"] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs frame index must be finite"):
+        align_iterate(frame, particles, reference, locs)
+
+
+@pytest.mark.parametrize("value", [0.5, 1.25])
+def test_align_iterate_rejects_fractional_frame(value: float) -> None:
+    """``locs`` frame indices must be whole numbers."""
+    frame, locs = _frame_and_locs()
+    locs["frame"] = locs["frame"].astype(np.float64)
+    locs.loc[0, "frame"] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs frame index must be an integer"):
+        align_iterate(frame, particles, reference, locs)
+
+
+@pytest.mark.parametrize("value", [-1.0, -2.0])
+def test_align_iterate_rejects_negative_frame(value: float) -> None:
+    """``locs`` frame indices must be non-negative."""
+    frame, locs = _frame_and_locs()
+    locs["frame"] = locs["frame"].astype(np.float64)
+    locs.loc[0, "frame"] = value
+    particles = np.stack([_centred_particle()])
+    reference = _centred_particle()
+
+    with pytest.raises(ValueError, match="locs frame index must be non-negative"):
+        align_iterate(frame, particles, reference, locs)
+
+
+def test_align_iterate_exposes_version() -> None:
+    """The public entry point carries a version."""
+    assert align_iterate.__version__ == "0.1.0"
