@@ -1140,7 +1140,17 @@ def _threshold_pair(
     ref: FloatArray,
     threshold: float,
 ) -> tuple[FloatArray, FloatArray]:
-    """Return thresholded copies used for estimation, or the originals."""
+    """Return the stack and reference to use for measuring the alignment.
+
+    If ``threshold > 0``, return new arrays in which every value at or below
+    ``threshold`` is set to 0 in both ``stack`` and ``ref``, so only the
+    taller parts of the particles drive the correlation. Otherwise return
+    ``stack`` and ``ref`` themselves, not copies.
+
+    The inputs are never modified. ``align_iterate`` measures the shift and
+    angle on the returned arrays, then applies them to the unthresholded
+    stack.
+    """
     if threshold <= 0.0:
         return stack, ref
     return (
