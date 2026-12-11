@@ -1242,8 +1242,8 @@ def align_iterate(
     translation_method : {'ncc', 'fft'}, default 'ncc'
         Correlation method passed to the translation stage.
     max_translation : float, default 5.0
-        Local-search drift limit passed to the NCC translation stage.
-        This parameter is not used by the ``'fft'`` method.
+        Largest shift in pixels searched for each particle per translation
+        pass with ``'ncc'`` (MATLAB ``Maxdrift``). Not used by ``'fft'``.
     rotation_iterations : int, default 2
         Number of rotation passes.
     rotation_method : {'rotate', 'polar'}, default 'rotate'
