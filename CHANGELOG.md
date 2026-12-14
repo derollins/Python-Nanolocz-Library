@@ -55,6 +55,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0-based, and the table uses named `x`, `y`, `frame` and optional `angle` columns.
   A particle that can't be cropped (outside the image, or frame out of range) gets its
   fallback image, and a `RuntimeWarning` lists the ids of those particles.
+- `localize` module, a port of NanoLocz `localize.m`:
+  - `localize()` refines detector-style detections in a 2D image or frame-first `(N, H, W)`
+    stack using `'bilinear'`, `'bicubic'` (default), `'lanczos2'`, `'lanczos3'`, `'gaussian'`
+    or `'sphere'`.
+  - Returns a `pandas.DataFrame` preserving the input detection index and order. Output
+    columns are `x, y` for interpolation; `x, y, sigma, amplitude` for Gaussian; and
+    `x, y, radius` for sphere. Failure rows are retained with NaN values, and input frame
+    indices are validated instead of being clipped.
+  - Uses true Lanczos kernels, MATLAB-style upsampling geometry and the MATLAB
+    `TwoDGaussFit` / nested `sumith_fit` models. The fork-only `cvcubic`/OpenCV path is not
+    included. Sphere `radius` follows MATLAB's mixed upsampled-lateral/image-height
+    convention and is not a physical radius in nanometres without calibration.
 
 ### Changed
 
