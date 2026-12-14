@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `correlation` module: `normxcorr2()`, an independent implementation of MATLAB-compatible
   normalized 2D cross-correlation (`'full'` output). The result does not depend on the
   units of the input data.
+- `filter` module: `gaussian()` and `subtract_gaussian()` spatial filters for 2D images
+  and frame-first `(N, H, W)` stacks, plus the `apply_filter()` dispatcher. Implements the
+  `Gaussian` and `-Gaussian` options of NanoLocz `filter_movie.m` with MATLAB-compatible
+  kernel size and replicate boundary handling; zero strength disables the filter.
 - `align` module, a port of NanoLocz `align_trans.m`, `align_rot.m` and
   `align_movie.m`:
   - `align_trans()` and `align_movie()` return a `pandas.DataFrame` with columns
